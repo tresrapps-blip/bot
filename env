@@ -1,0 +1,8 @@
+BOT_TOKEN=8737772078:AAEb2j6Pz0yq91AQOFTlAEe8FEURwsBnh4M
+
+# Cole aqui o header X-API-TOKEN (DevTools > Network > requisição "pnde" > Request Headers).
+# Se deixar vazio, o bot pergunta no terminal na primeira execução.
+X_API_TOKEN=
+
+# Horário do resgate automático (Brasília)
+AUTO_TIME=00:05

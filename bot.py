@@ -1,0 +1,1618 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Central de Pacotes — bot do Telegram para resgatar pacotes com os pontos da sua conta.
+
+Fluxo da API:
+  1) POST /{uuid}/pnde   {"msisdn": "85991234567"}      -> envia o SMS com o PIN
+  2) POST /{uuid}/vapi   header X-PINCODE=<pin>          -> JWT no header X-Authorization
+  3) GET  /{uuid}/hmld                                   -> carteira (wallet.balance, em PONTOS)
+  4) GET  /{uuid}/przl/v2                                -> pacotes (price também em pontos)
+  5) POST /{uuid}/wtdr   {"packageId": 5, "destinationMsisdn": null}  -> resgata o pacote
+
+Proteções de uso:
+  - intervalo mínimo global entre requisições à API
+  - cooldown por usuário nos botões
+  - pausa automática se a API responder 429
+  - resgates em lote com atraso entre cada chamada
+
+Resgate automático noturno (opcional, por usuário): resgata só os pacotes que o próprio
+usuário marcou, apenas se estiverem disponíveis e couberem no saldo dele.
+Requer: pip install "python-telegram-bot[job-queue]"
+
+Configuração (.env): BOT_TOKEN, X_API_TOKEN e, opcionalmente, AUTO_TIME=00:05
+"""
+
+import asyncio
+import base64
+import functools
+import html
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from datetime import time as dtime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def fatal(msg: str) -> None:
+    """Mostra o erro e espera, para a janela não fechar sozinha."""
+    print("\n" + "=" * 60 + "\n❌ " + msg + "\n" + "=" * 60)
+    try:
+        input("\nPressione ENTER para sair...")
+    except Exception:
+        pass
+    sys.exit(1)
+
+
+try:
+    import requests
+    from dotenv import load_dotenv
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+    from telegram.constants import ParseMode
+    from telegram.error import BadRequest, RetryAfter
+    from telegram.ext import (
+        Application,
+        CallbackQueryHandler,
+        CommandHandler,
+        ContextTypes,
+        ConversationHandler,
+        MessageHandler,
+        PicklePersistence,
+        filters,
+    )
+    from telegram.warnings import PTBUserWarning
+except ImportError as e:
+    fatal(
+        f"Biblioteca faltando: {e}\n\nInstale com:\n"
+        f"  {sys.executable} -m pip install -r requirements.txt"
+    )
+
+warnings.filterwarnings("ignore", category=PTBUserWarning)
+
+try:  # limitador oficial do python-telegram-bot (pip install "python-telegram-bot[rate-limiter]")
+    from telegram.ext import AIORateLimiter
+except ImportError:
+    AIORateLimiter = None
+
+# ── Config ──────────────────────────────────────────────────────────────
+APP_NAME = "Central de Pacotes"
+BASE_DIR = Path(__file__).resolve().parent
+ENV_FILE = BASE_DIR / ".env"
+load_dotenv(ENV_FILE, encoding="utf-8-sig")
+load_dotenv(Path.cwd() / ".env", encoding="utf-8-sig")
+
+# O token do bot fica SOMENTE no .env (BOT_TOKEN=...). Nunca cole em código ou chat.
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip().strip("\"'")
+if not BOT_TOKEN or "coloque" in BOT_TOKEN:
+    fatal(
+        "BOT_TOKEN não encontrado.\n\n"
+        f"Procurei o arquivo em: {ENV_FILE}\n"
+        f"O arquivo existe? {'sim' if ENV_FILE.exists() else 'NÃO'}\n\n"
+        "O arquivo precisa se chamar exatamente .env (sem .txt no final), ficar na mesma\n"
+        "pasta do bot.py e ter a linha: BOT_TOKEN=seu_token"
+    )
+
+API_BASE = os.getenv("API_BASE", "https://api.prezaofree.com.br")
+UUID = os.getenv("PREZAO_UUID", "39dd54c0-9ea1-4708-a9c5-5120810b3b72")
+APP_VERSION = os.getenv("APP_VERSION", "3.6.10")
+X_API_TOKEN = (os.getenv("X_API_TOKEN") or "").strip()
+if not X_API_TOKEN and sys.stdin and sys.stdin.isatty():
+    print(
+        "\nX_API_TOKEN não definido. Sem ele o servidor pode ignorar o envio do SMS.\n"
+        "Pegue no navegador: DevTools > Network > requisição 'pnde' > Request Headers > X-API-TOKEN"
+    )
+    X_API_TOKEN = input("Cole o X-API-TOKEN (ou ENTER para pular): ").strip().strip("\"'")
+    if X_API_TOKEN:
+        with open(ENV_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"X_API_TOKEN={X_API_TOKEN}\n")
+        print("X_API_TOKEN salvo no .env")
+
+PERSISTENCE_FILE = os.getenv("PERSISTENCE_FILE", str(BASE_DIR / "bot_data.pkl"))
+TIMEOUT = 30
+
+# Limites de uso
+MIN_INTERVAL = float(os.getenv("MIN_INTERVAL", "0.25"))     # s entre requisições da mesma conta
+USER_COOLDOWN = float(os.getenv("USER_COOLDOWN", "0.5"))    # s entre toques do mesmo usuário
+REDEEM_DELAY = float(os.getenv("REDEEM_DELAY", "1.0"))      # s entre resgates em lote
+USER_GAP = float(os.getenv("USER_GAP", "2.0"))              # s entre usuários no auto-resgate
+DEFAULT_PAUSE = 60                                          # s de pausa após HTTP 429
+
+# Horário do auto-resgate (America/Sao_Paulo = UTC-3, sem horário de verão atualmente)
+TZ = timezone(timedelta(hours=-3))
+AUTO_TIME_TXT = os.getenv("AUTO_TIME", "00:05")
+try:
+    _h, _m = AUTO_TIME_TXT.split(":")
+    AUTO_TIME = dtime(int(_h), int(_m), tzinfo=TZ)
+except Exception:
+    AUTO_TIME_TXT = "00:05"
+    AUTO_TIME = dtime(0, 5, tzinfo=TZ)
+
+# ── Auto Vídeos (madrugada) ───────────────────────────────────────────────
+AUTO_VIDEO_TIME_TXT = os.getenv("AUTO_VIDEO_TIME", "03:00")
+try:
+    _hv, _mv = AUTO_VIDEO_TIME_TXT.split(":")
+    AUTO_VIDEO_TIME = dtime(int(_hv), int(_mv), tzinfo=TZ)
+except Exception:
+    AUTO_VIDEO_TIME_TXT = "03:00"
+    AUTO_VIDEO_TIME = dtime(3, 0, tzinfo=TZ)
+
+# Anti-ban: limite diário e intervalos (segundos)
+VIDEO_DAILY_LIMIT = int(os.getenv("VIDEO_DAILY_LIMIT", "20"))
+VIDEO_MIN_DELAY = float(os.getenv("VIDEO_MIN_DELAY", "30"))
+VIDEO_MAX_DELAY = float(os.getenv("VIDEO_MAX_DELAY", "120"))
+
+HEADERS = {
+    "X-APP-VERSION": APP_VERSION,
+    "X-CHANNEL": "WEB",
+    "X-CONNECTIVITY": "true",
+    "Origin": "https://prezaofree.com.br",
+    "Referer": "https://prezaofree.com.br/",
+    "User-Agent": (
+        "Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+    ),
+    "Accept": "*/*",
+    "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-site",
+}
+
+LOGIN_PHONE, LOGIN_CODE, LOGIN_TOKEN = range(3)
+HTML = ParseMode.HTML
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("bot")
+
+
+# ── Exceções ────────────────────────────────────────────────────────────
+class ApiError(Exception):
+    """Erro de API com mensagem amigável."""
+
+
+class AuthError(ApiError):
+    """Token ausente, inválido ou expirado."""
+
+
+class RateLimited(ApiError):
+    """A API pediu para reduzir o ritmo (HTTP 429) ou estamos em pausa."""
+
+
+# ── Controle de ritmo (global) ──────────────────────────────────────────
+_throttle_lock = threading.Lock()
+_last_by_key: Dict[str, float] = {}
+_blocked_until = 0.0
+_sessions: Dict[str, "requests.Session"] = {}
+
+
+def _get_session(token: Optional[str]) -> "requests.Session":
+    """Reaproveita a conexão (TCP/TLS) por conta: evita refazer o handshake a cada toque."""
+    key = token or ""
+    with _throttle_lock:
+        s = _sessions.get(key)
+        if s is None:
+            s = requests.Session()
+            s.headers.update(HEADERS)
+            if token:
+                s.headers["X-AUTHORIZATION"] = token
+            _sessions[key] = s
+        return s
+
+
+def _throttle(key: str) -> None:
+    """Intervalo mínimo entre requisições da mesma conta; respeita pausas pedidas pela API (429)."""
+    with _throttle_lock:
+        now = time.monotonic()
+        if now < _blocked_until:
+            raise RateLimited(f"Servidor pediu pausa. Tente de novo em {int(_blocked_until - now) + 1}s.")
+        slot = max(now, _last_by_key.get(key, 0.0) + MIN_INTERVAL)
+        _last_by_key[key] = slot
+    wait = slot - now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _set_pause(seconds: int) -> None:
+    global _blocked_until
+    with _throttle_lock:
+        _blocked_until = max(_blocked_until, time.monotonic() + seconds)
+
+
+# ── Modelos ─────────────────────────────────────────────────────────────
+@dataclass
+class Package:
+    id: int
+    name: str
+    offer: str
+    unit: str             # MB / VOZ / SMS
+    price: int            # em PONTOS
+    validity: int
+    available: bool
+    note: str = ""
+    block_note: str = ""
+
+
+@dataclass
+class Summary:
+    details: str = ""
+    limit: int = 0
+    used: int = 0
+
+
+@dataclass
+class Wallet:
+    balance: int
+    user_id: str = ""
+    display: str = ""
+    expires: str = ""
+
+
+def _int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool(value: Any, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "sim")
+    return bool(value)
+
+
+def pts(n: int) -> str:
+    return f"{n:,}".replace(",", ".")
+
+
+def _error_message(r: requests.Response) -> str:
+    try:
+        data = r.json()
+        if isinstance(data, dict):
+            title = data.get("title")
+            msg = data.get("message") or data.get("error")
+            if isinstance(msg, dict):
+                msg = msg.get("message")
+            parts = [str(x).replace("\n", " ").strip() for x in (title, msg) if x]
+            if parts:
+                return " — ".join(parts)
+    except ValueError:
+        pass
+    return f"Erro {r.status_code} na API"
+
+
+def _json(r: requests.Response) -> Any:
+    try:
+        return r.json() if r.content else {}
+    except ValueError:
+        return {}
+
+
+def jwt_info(token: str) -> str:
+    """Resumo NÃO sensível do JWT (formato, validade, nomes dos campos) para diagnóstico."""
+    parts = token.split(".")
+    try:
+        seg = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(seg))
+        exp = payload.get("exp")
+        exp_txt = datetime.fromtimestamp(exp).strftime("%d/%m/%Y %H:%M:%S") if exp else "sem exp"
+        return f"partes={len(parts)} tamanho={len(token)} expira={exp_txt} campos={sorted(payload)}"
+    except Exception:
+        return f"partes={len(parts)} tamanho={len(token)} (payload não decodificável)"
+
+
+# ── Cliente da API (um por usuário) ─────────────────────────────────────
+class PrezaoAPI:
+    def __init__(self, token: Optional[str] = None, on_token=None):
+        self.session = _get_session(token)
+        self.token = token
+        self.on_token = on_token
+
+    def _request(self, method: str, path: str, *, login: bool = False,
+                 headers: Optional[Dict[str, str]] = None, **kwargs) -> requests.Response:
+        _throttle(self.token or "anon")
+        try:
+            r = self.session.request(
+                method, f"{API_BASE}{path}", headers=headers, timeout=TIMEOUT, **kwargs
+            )
+        except requests.RequestException as e:
+            raise ApiError("Falha de conexão com a API.") from e
+
+        short = path.replace(f"/{UUID}", "")
+        if r.ok:
+            logger.info("%s %s -> HTTP %s", method, short, r.status_code)
+        else:
+            logger.warning("%s %s -> HTTP %s | %s", method, short, r.status_code, (r.text or "")[:300])
+
+        new_token = r.headers.get("X-Authorization")
+        if new_token and not login and new_token != self.token:
+            logger.info("Servidor renovou o token da sessão.")
+            self.token = new_token
+            self.session.headers["X-AUTHORIZATION"] = new_token
+            _sessions[new_token] = self.session
+            if self.on_token:
+                self.on_token(new_token)
+
+        if r.status_code == 429:
+            retry_after = _int(r.headers.get("Retry-After"), DEFAULT_PAUSE) or DEFAULT_PAUSE
+            _set_pause(retry_after)
+            raise RateLimited(f"Muitas tentativas. Aguarde cerca de {retry_after}s e tente de novo.")
+        if r.status_code in (401, 403) and not login:
+            raise AuthError(f"O servidor recusou a sessão (HTTP {r.status_code}): {_error_message(r)}")
+        if not r.ok:
+            raise ApiError(_error_message(r))
+        return r
+
+    @staticmethod
+    def _login_headers(msisdn: str) -> Dict[str, str]:
+        h = {
+            "X-USER-ID": msisdn,
+            "X-IGNORE-SESSION-EXPIRED": "true",
+            "X-AUTHORIZATION": "",
+        }
+        if X_API_TOKEN:
+            h["X-API-TOKEN"] = X_API_TOKEN
+        return h
+
+    # ─── Login por SMS ──────────────────────────────────────────────────
+    def send_pin(self, msisdn: str) -> Tuple[str, Optional[str]]:
+        try:
+            r = self._request("POST", f"/{UUID}/pnde", login=True,
+                              headers=self._login_headers(msisdn), json={"msisdn": msisdn})
+        except RateLimited:
+            raise
+        except ApiError as e:
+            logger.warning("pnde falhou: %s", e)
+            if not X_API_TOKEN:
+                raise ApiError(f"{e} (confira o X_API_TOKEN no .env)") from e
+            raise
+        body = (r.text or "").strip()
+        logger.info("pnde -> HTTP %s | corpo: %s", r.status_code, body[:300] or "(vazio)")
+        data = _json(r)
+        token = data.get("token") if isinstance(data, dict) else None
+        return body, (str(token) if token else None)
+
+    def confirm_pin(self, msisdn: str, pin: str, pin_token: Optional[str] = None) -> str:
+        headers = self._login_headers(msisdn)
+        headers["X-PINCODE"] = pin
+        try:
+            r = self._request("POST", f"/{UUID}/vapi", login=True,
+                              headers=headers, json={"token": pin_token or pin})
+        except RateLimited:
+            raise
+        except ApiError as e:
+            raise ApiError(f"Código recusado: {e}") from e
+        token = r.headers.get("X-Authorization")
+        logger.info("vapi -> HTTP %s | token: %s", r.status_code, jwt_info(token) if token else "AUSENTE")
+        if not token:
+            raise ApiError("A API não retornou o token de autorização.")
+        return token
+
+    # ─── Conta ──────────────────────────────────────────────────────────
+    def get_wallet(self) -> Wallet:
+        data = _json(self._request("GET", f"/{UUID}/hmld"))
+        w = data.get("wallet") or {}
+        info = data.get("nomadInfo") or {}
+        return Wallet(
+            balance=_int(w.get("balance")),
+            user_id=str(w.get("userId") or ""),
+            display=str(info.get("displayName") or ""),
+            expires=str(w.get("expirationDate") or ""),
+        )
+
+    def get_packages(self) -> Tuple[Summary, List[Package]]:
+        data = _json(self._request("GET", f"/{UUID}/przl/v2"))
+        if not isinstance(data, dict):
+            data = {}
+        sm = data.get("summary") or {}
+        summary = Summary(
+            details=str(sm.get("details") or ""),
+            limit=_int(sm.get("limit")),
+            used=_int(sm.get("used")),
+        )
+        packages: List[Package] = []
+        for p in data.get("packages") or []:
+            if not isinstance(p, dict):
+                continue
+            offers = p.get("offers") or []
+            first = offers[0] if offers and isinstance(offers[0], dict) else {}
+            packages.append(Package(
+                id=_int(p.get("id")),
+                name=str(p.get("name") or "Pacote"),
+                offer=str(first.get("description") or p.get("description") or p.get("name") or "Pacote"),
+                unit=str(first.get("unit") or "MB").upper(),
+                price=_int(p.get("price")),
+                validity=_int(p.get("validity")),
+                available=_bool(p.get("available")),
+                note=str(p.get("extraDescription") or ""),
+                block_note=str(p.get("availableDescription") or ""),
+            ))
+        logger.info("Pacotes: %d no total, %d disponíveis",
+                    len(packages), sum(p.available for p in packages))
+        if not packages:
+            logger.warning("Resposta sem pacotes: %s", json.dumps(data, ensure_ascii=False)[:300])
+        return summary, packages
+
+    def redeem_package(self, package_id: int) -> Dict[str, Any]:
+        r = self._request("POST", f"/{UUID}/wtdr",
+                          json={"packageId": package_id, "destinationMsisdn": None})
+        data = _json(r)
+        logger.info("wtdr(%s) -> %s", package_id, json.dumps(data, ensure_ascii=False)[:300])
+        return data if isinstance(data, dict) else {}
+
+    def watch_video(self) -> Dict[str, Any]:
+        """Assiste um vídeo (rewarded) para ganhar pontos. Endpoint: POST /{uuid}/video/watch"""
+        r = self._request("POST", f"/{UUID}/video/watch", json={})
+        data = _json(r)
+        logger.info("video/watch -> %s", json.dumps(data, ensure_ascii=False)[:300])
+        return data if isinstance(data, dict) else {}
+
+
+# ── Helpers de UI ───────────────────────────────────────────────────────
+def is_logged(context: ContextTypes.DEFAULT_TYPE) -> bool:
+    return bool(context.user_data.get("auth_token"))
+
+
+def get_api(context: ContextTypes.DEFAULT_TYPE) -> PrezaoAPI:
+    def save(new_token: str) -> None:
+        context.user_data["auth_token"] = new_token
+
+    return PrezaoAPI(context.user_data.get("auth_token"), on_token=save)
+
+
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+UNIT_ICON = {"MB": "🌐", "GB": "🌐", "VOZ": "📞", "SMS": "💬"}
+UNIT_TITLE = {"MB": "Internet", "GB": "Internet", "VOZ": "Voz", "SMS": "SMS"}
+GROUP_ORDER = ["Internet", "Voz", "SMS"]
+
+
+def unit_icon(unit: str) -> str:
+    return UNIT_ICON.get(unit, "🎁")
+
+
+def unit_title(unit: str) -> str:
+    return UNIT_TITLE.get(unit, "Outros")
+
+
+def bar(used: int, limit: int, width: int = 5) -> str:
+    if limit <= 0:
+        return ""
+    filled = max(0, min(width, round(used / limit * width)))
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def fmt_date(iso: str) -> str:
+    try:
+        return datetime.strptime(iso[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+    except ValueError:
+        return ""
+
+
+def main_menu_keyboard(logged: bool) -> InlineKeyboardMarkup:
+    if not logged:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔐 Entrar com meu número", callback_data="menu_login")],
+            [InlineKeyboardButton("✖️ Fechar", callback_data="menu_close")],
+        ])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎁 Resgatar pacote", callback_data="menu_redeem")],
+        [InlineKeyboardButton("💰 Carteira", callback_data="menu_wallet"),
+         InlineKeyboardButton("🔄 Atualizar", callback_data="menu_main")],
+        [InlineKeyboardButton("🌙 Resgate automático", callback_data="auto_menu")],
+        [InlineKeyboardButton("🎬 Auto Vídeos", callback_data="video_menu")],
+        [InlineKeyboardButton("🚪 Sair", callback_data="menu_logout"),
+         InlineKeyboardButton("✖️ Fechar", callback_data="menu_close")],
+    ])
+
+
+def back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Início", callback_data="menu_main")]])
+
+
+def login_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔑 Entrar com token", callback_data="login_token")],
+        [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+    ])
+
+
+def code_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔁 Reenviar código", callback_data="login_resend")],
+        [InlineKeyboardButton("📱 Trocar número", callback_data="menu_login"),
+         InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+    ])
+
+
+def home_text(wallet: Optional[Wallet], summary: Optional[Summary], logged: bool) -> str:
+    head = f"✨ <b>{APP_NAME}</b>\n{LINE}"
+    if not logged:
+        return (f"{head}\n👋 Olá! Entre com seu número para resgatar pacotes "
+                f"direto por aqui.\n{LINE}")
+    body = ""
+    if wallet:
+        body += f"\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+        if wallet.display:
+            body += f"\n📱 Linha: <code>{html.escape(wallet.display)}</code>"
+    if summary and summary.limit:
+        body += f"\n📅 Hoje: {bar(summary.used, summary.limit)} <b>{summary.used}/{summary.limit}</b>"
+    if not body:
+        body = "\n✅ Você está conectado."
+    return f"{head}{body}\n{LINE}\n<i>Escolha uma opção 👇</i>"
+
+
+def fmt_wallet(w: Wallet, s: Optional[Summary] = None) -> str:
+    text = f"💰 <b>Carteira</b>\n{LINE}\n💎 Saldo: <b>{pts(w.balance)} pts</b>"
+    if w.display:
+        text += f"\n📱 Linha: <code>{html.escape(w.display)}</code>"
+    exp = fmt_date(w.expires)
+    if exp:
+        text += f"\n⏳ Pontos válidos até <b>{exp}</b>"
+    if s and s.limit:
+        text += f"\n📅 Hoje: {bar(s.used, s.limit)} <b>{s.used}/{s.limit}</b>"
+    return text + f"\n{LINE}"
+
+
+async def safe_delete(message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+async def show(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, kb=None) -> None:
+    """Mostra o texto no 'painel' do usuário (edita a mensagem existente; senão envia)."""
+    chat_id = update.effective_chat.id
+    query = update.callback_query
+    if query and query.message:
+        context.user_data["panel"] = query.message.message_id
+
+    panel_id = context.user_data.get("panel")
+    if panel_id:
+        try:
+            await context.bot.edit_message_text(
+                text, chat_id=chat_id, message_id=panel_id,
+                reply_markup=kb, parse_mode=HTML,
+            )
+            return
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return
+        except Exception:
+            pass
+
+    msg = await context.bot.send_message(chat_id, text, reply_markup=kb, parse_mode=HTML)
+    context.user_data["panel"] = msg.message_id
+
+
+async def ack(update: Update, text: Optional[str] = None) -> None:
+    if update.callback_query:
+        try:
+            await update.callback_query.answer(text)
+        except Exception:
+            pass
+
+
+# Cooldown por usuário (evita rajadas de toques)
+_last_action: Dict[int, float] = {}
+
+
+def cooldown(fn):
+    @functools.wraps(fn)
+    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE, *args, **kwargs):
+        uid = update.effective_user.id if update.effective_user else 0
+        now = time.monotonic()
+        if now - _last_action.get(uid, 0.0) < USER_COOLDOWN:
+            await ack(update, "⏳ Aguarde um instante...")
+            return None
+        _last_action[uid] = now
+        return await fn(update, context, *args, **kwargs)
+
+    return wrapper
+
+
+async def need_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await show(update, context, home_text(None, None, False), main_menu_keyboard(False))
+
+
+async def handle_error(update: Update, context: ContextTypes.DEFAULT_TYPE, e: Exception) -> None:
+    if isinstance(e, AuthError):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔐 Entrar de novo", callback_data="menu_login")],
+            [InlineKeyboardButton("« Voltar", callback_data="menu_main")],
+        ])
+        await show(update, context, f"🔐 {html.escape(str(e))}", kb)
+    elif isinstance(e, ApiError):
+        await show(update, context, f"❌ {html.escape(str(e))}", back_keyboard())
+    else:
+        logger.exception("Erro inesperado", exc_info=e)
+        await show(update, context, "❌ Erro interno. Tente novamente.", back_keyboard())
+
+
+# ── Menu principal ──────────────────────────────────────────────────────
+_CACHE_TTL = float(os.getenv("CACHE_TTL", "10"))
+_cache: Dict[str, Tuple[float, Tuple[Wallet, Summary, List[Package]]]] = {}
+_pool = ThreadPoolExecutor(max_workers=8)
+
+
+def cache_clear(token: Optional[str]) -> None:
+    _cache.pop(token or "", None)
+
+
+def _redeem_data(api: PrezaoAPI, fresh: bool = False) -> Tuple[Wallet, Summary, List[Package]]:
+    """Carteira + pacotes buscados em paralelo, com cache curto (CACHE_TTL segundos)."""
+    if not fresh:
+        hit = _cache.get(api.token or "")
+        if hit and time.monotonic() - hit[0] < _CACHE_TTL:
+            return hit[1]
+    f_wallet = _pool.submit(api.get_wallet)
+    f_pk = _pool.submit(api.get_packages)
+    wallet = f_wallet.result()
+    summary, packages = f_pk.result()
+    data = (wallet, summary, packages)
+    _cache[api.token or ""] = (time.monotonic(), data)
+    return data
+
+
+def _dash_data(api: PrezaoAPI) -> Tuple[Wallet, Summary]:
+    wallet, summary, _ = _redeem_data(api)
+    return wallet, summary
+
+
+async def render_home(update: Update, context: ContextTypes.DEFAULT_TYPE, notice: str = ""):
+    logged = is_logged(context)
+    wallet = summary = None
+    if logged:
+        try:
+            wallet, summary = await asyncio.wait_for(
+                asyncio.to_thread(_dash_data, get_api(context)), 20
+            )
+        except Exception as e:
+            logger.info("Painel sem dados: %s", e)
+    text = home_text(wallet, summary, logged)
+    if notice:
+        text = f"{notice}\n\n{text}"
+    await show(update, context, text, main_menu_keyboard(logged))
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await safe_delete(update.message)
+    context.user_data.pop("panel", None)
+    await render_home(update, context)
+    return ConversationHandler.END
+
+
+@cooldown
+async def menu_main(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    await render_home(update, context)
+    return ConversationHandler.END
+
+
+async def menu_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if update.callback_query and update.callback_query.message:
+        await safe_delete(update.callback_query.message)
+    context.user_data.pop("panel", None)
+    return ConversationHandler.END
+
+
+async def menu_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    for key in ("auth_token", "msisdn", "pin_token", "auto_enabled"):
+        context.user_data.pop(key, None)
+    await render_home(update, context, notice="🚪 Você saiu da conta.")
+
+
+# ── Login ───────────────────────────────────────────────────────────────
+LOGIN_PROMPT = (
+    f"🔐 <b>Entrar com seu número</b>\n{LINE}\n"
+    "Digite seu número com DDD (o +55 é automático):\n"
+    "<code>11 99999-9999</code>"
+)
+
+
+def normalize_phone(text: str) -> Optional[str]:
+    """Devolve só dígitos com DDI 55 (ex.: 5511999999999) ou None se inválido."""
+    digits = re.sub(r"\D", "", text or "").lstrip("0")
+    if len(digits) in (12, 13) and digits.startswith("55"):
+        digits = digits[2:]
+    if len(digits) == 10 and digits[2] in "6789":
+        digits = digits[:2] + "9" + digits[2:]
+    if len(digits) not in (10, 11) or digits[0] == "0" or digits[1] == "0":
+        return None
+    if len(digits) == 11 and digits[2] != "9":
+        return None
+    return "55" + digits
+
+
+def fmt_phone(msisdn: str) -> str:
+    return f"+55 {msisdn[:2]} {msisdn[2:-4]}-{msisdn[-4:]}"
+
+
+async def menu_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    context.user_data.pop("msisdn", None)
+    await show(update, context, LOGIN_PROMPT, login_keyboard())
+    return LOGIN_PHONE
+
+
+async def _send_code(update: Update, context: ContextTypes.DEFAULT_TYPE, msisdn: str):
+    await show(update, context, f"📱 Enviando código para <b>{fmt_phone(msisdn)}</b>...")
+    try:
+        body, pin_token = await asyncio.to_thread(PrezaoAPI().send_pin, msisdn)
+    except ApiError as e:
+        await show(update, context, f"❌ {html.escape(str(e))}\n\n" + LOGIN_PROMPT, login_keyboard())
+        return LOGIN_PHONE
+    except Exception:
+        logger.exception("Erro ao enviar código")
+        await show(update, context, "❌ Erro ao enviar código.\n\n" + LOGIN_PROMPT, login_keyboard())
+        return LOGIN_PHONE
+
+    context.user_data["msisdn"] = msisdn
+    context.user_data["pin_token"] = pin_token
+    extra = ""
+    if not X_API_TOKEN:
+        extra = ("\n\n⚠️ <i>X_API_TOKEN não configurado: o servidor pode aceitar o pedido "
+                 "mas não enviar o SMS.</i>")
+    await show(
+        update, context,
+        f"📨 <b>Código solicitado</b>\n{LINE}\n"
+        f"Número: <b>{fmt_phone(msisdn)}</b>\n\n"
+        f"Digite o código de 6 dígitos que chegar por SMS:{extra}",
+        code_keyboard(),
+    )
+    return LOGIN_CODE
+
+
+async def login_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text or ""
+    await safe_delete(update.message)
+
+    digits = normalize_phone(text)
+    if not digits:
+        await show(update, context, "❌ Número inválido.\n\n" + LOGIN_PROMPT, login_keyboard())
+        return LOGIN_PHONE
+    return await _send_code(update, context, digits[2:])
+
+
+@cooldown
+async def login_resend(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    msisdn = context.user_data.get("msisdn")
+    if not msisdn:
+        await show(update, context, LOGIN_PROMPT, login_keyboard())
+        return LOGIN_PHONE
+    return await _send_code(update, context, msisdn)
+
+
+async def login_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    code = (update.message.text or "").strip()
+    await safe_delete(update.message)
+
+    if not re.fullmatch(r"\d{6}", code):
+        await show(update, context, "❌ O código deve ter 6 dígitos. Tente de novo:", code_keyboard())
+        return LOGIN_CODE
+
+    msisdn = context.user_data.get("msisdn")
+    if not msisdn:
+        await show(update, context, "❌ Sessão expirada.\n\n" + LOGIN_PROMPT, login_keyboard())
+        return LOGIN_PHONE
+
+    await show(update, context, "🔄 Verificando código...")
+    try:
+        token = await asyncio.to_thread(
+            PrezaoAPI().confirm_pin, msisdn, code, context.user_data.get("pin_token")
+        )
+    except ApiError as e:
+        await show(update, context, f"❌ {html.escape(str(e))}\n\nDigite o código novamente:", code_keyboard())
+        return LOGIN_CODE
+    except Exception:
+        logger.exception("Erro no login")
+        await show(update, context, "❌ Erro no login. Tente novamente:", code_keyboard())
+        return LOGIN_CODE
+
+    context.user_data["auth_token"] = token
+    await render_home(update, context, notice="✅ <b>Login realizado com sucesso!</b>")
+    return ConversationHandler.END
+
+
+async def login_token_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    await show(
+        update, context,
+        "🔑 <b>Login por token</b>\n\n"
+        "Cole o valor do header <code>X-AUTHORIZATION</code> da sua sessão.",
+        back_keyboard(),
+    )
+    return LOGIN_TOKEN
+
+
+async def login_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    token = (update.message.text or "").strip().strip("\"'")
+    await safe_delete(update.message)  # apaga o token do chat
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+
+    if len(token) < 20:
+        await show(update, context, "❌ Token inválido. Cole novamente:", back_keyboard())
+        return LOGIN_TOKEN
+
+    await show(update, context, "🔄 Validando token...")
+    try:
+        await asyncio.to_thread(PrezaoAPI(token).get_wallet)
+    except ApiError as e:
+        await show(update, context, f"❌ {html.escape(str(e))}\n\nCole outro token:", back_keyboard())
+        return LOGIN_TOKEN
+    except Exception:
+        logger.exception("Erro ao validar token")
+        await show(update, context, "❌ Erro ao validar. Tente novamente:", back_keyboard())
+        return LOGIN_TOKEN
+
+    context.user_data["auth_token"] = token
+    await render_home(update, context, notice="✅ <b>Login realizado com sucesso!</b>")
+    return ConversationHandler.END
+
+
+# ── Carteira / Resgate ──────────────────────────────────────────────────
+def sorted_groups(packages: List[Package]) -> List[Tuple[str, List[Package]]]:
+    groups: Dict[str, List[Package]] = {}
+    for p in sorted(packages, key=lambda x: (x.price, x.id)):
+        groups.setdefault(unit_title(p.unit), []).append(p)
+    names = [g for g in GROUP_ORDER if g in groups] + [g for g in groups if g not in GROUP_ORDER]
+    return [(g, groups[g]) for g in names]
+
+
+def plan_affordable(packages: List[Package], balance: int) -> List[Package]:
+    """Pacotes disponíveis que cabem no saldo, do mais barato ao mais caro (soma <= saldo)."""
+    plan: List[Package] = []
+    remaining = balance
+    for p in sorted((x for x in packages if x.available), key=lambda x: (x.price, x.id)):
+        if p.price <= remaining:
+            plan.append(p)
+            remaining -= p.price
+    return plan
+
+
+def packages_text(wallet: Wallet, summary: Summary, packages: List[Package]) -> str:
+    text = f"🎁 <b>Resgatar pacote</b>\n{LINE}\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+    if summary.limit:
+        text += f"\n📅 Hoje: {bar(summary.used, summary.limit)} <b>{summary.used}/{summary.limit}</b>"
+    if summary.details:
+        text += f"\n<i>{html.escape(summary.details)}</i>"
+    for title, items in sorted_groups(packages):
+        text += f"\n\n{unit_icon(items[0].unit)} <b>{title}</b>"
+        for p in items:
+            line = f"\n{'✅' if p.available else '🔒'} {html.escape(p.offer)} — <b>{pts(p.price)} pts</b>"
+            if not p.available and p.block_note:
+                line += f"  <i>({html.escape(p.block_note)})</i>"
+            text += line
+    return text + f"\n{LINE}\n<i>Toque em um pacote para resgatar 👇</i>"
+
+
+def packages_keyboard(packages: List[Package], balance: int) -> InlineKeyboardMarkup:
+    buttons = []
+    for _, items in sorted_groups(packages):
+        for p in items:
+            icon = unit_icon(p.unit) if p.available else "🔒"
+            buttons.append(InlineKeyboardButton(
+                f"{icon} {p.offer} · {pts(p.price)} pts", callback_data=f"redeem_{p.id}"
+            ))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+    plan = plan_affordable(packages, balance)
+    if len(plan) > 1:
+        rows.append([InlineKeyboardButton(
+            f"📦 Resgatar vários ({len(plan)}) · {pts(sum(p.price for p in plan))} pts",
+            callback_data="redeem_all",
+        )])
+
+    rows.append([InlineKeyboardButton("🔄 Atualizar", callback_data="menu_redeem"),
+                 InlineKeyboardButton("🏠 Início", callback_data="menu_main")])
+    return InlineKeyboardMarkup(rows)
+
+
+def retry_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎁 Escolher outro pacote", callback_data="menu_redeem")],
+        [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+    ])
+
+
+def looks_like_failure(title: str, message: str) -> bool:
+    t = f"{title} {message}".lower()
+    bad = re.search(r"erro|ops|falha|limite|insuficien|indispon|não foi poss|nao foi poss|tente", t)
+    return bool(bad) and "sucesso" not in t
+
+
+@cooldown
+async def menu_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    try:
+        wallet, summary = await asyncio.to_thread(_dash_data, get_api(context))
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎁 Resgatar pacote", callback_data="menu_redeem"),
+             InlineKeyboardButton("🔄 Atualizar", callback_data="menu_wallet")],
+            [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+        ])
+        await show(update, context, fmt_wallet(wallet, summary), kb)
+    except Exception as e:
+        await handle_error(update, context, e)
+
+
+@cooldown
+async def menu_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    try:
+        wallet, summary, packages = await asyncio.to_thread(_redeem_data, get_api(context))
+    except Exception as e:
+        return await handle_error(update, context, e)
+
+    if not packages:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Atualizar", callback_data="menu_redeem"),
+                                    InlineKeyboardButton("🏠 Início", callback_data="menu_main")]])
+        return await show(
+            update, context,
+            f"📭 <b>Nenhum pacote retornado agora.</b>\n{LINE}\nTente atualizar em instantes.", kb,
+        )
+    await show(update, context, packages_text(wallet, summary, packages),
+               packages_keyboard(packages, wallet.balance))
+
+
+@cooldown
+async def redeem_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tela de confirmação de um pacote (callback redeem_<id>)."""
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    pkg_id = update.callback_query.data.split("_", 1)[1]
+    try:
+        wallet, _, packages = await asyncio.to_thread(_redeem_data, get_api(context))
+    except Exception as e:
+        return await handle_error(update, context, e)
+
+    pkg = next((p for p in packages if str(p.id) == pkg_id), None)
+    if not pkg:
+        return await show(update, context, "❌ Esse pacote não está mais na lista.", retry_keyboard())
+    if wallet.balance < pkg.price:
+        return await show(
+            update, context,
+            f"💸 <b>Saldo insuficiente</b>\n{LINE}\n"
+            f"Você tem <b>{pts(wallet.balance)} pts</b> e este pacote custa <b>{pts(pkg.price)} pts</b>.",
+            retry_keyboard(),
+        )
+    text = (
+        f"🎁 <b>Confirmar resgate</b>\n{LINE}\n"
+        f"{unit_icon(pkg.unit)} <b>{html.escape(pkg.offer)}</b>  <i>({html.escape(pkg.name)})</i>\n"
+    )
+    if pkg.note:
+        text += f"⏱ {html.escape(pkg.note)}\n"
+    text += (
+        f"💎 Custo: <b>{pts(pkg.price)} pts</b>\n"
+        f"💰 Saldo: {pts(wallet.balance)} → <b>{pts(wallet.balance - pkg.price)}</b> pts"
+    )
+    if not pkg.available:
+        why = f": {html.escape(pkg.block_note)}" if pkg.block_note else ""
+        text += (f"\n\n⚠️ <i>O app marca este pacote como indisponível{why}. "
+                 f"Posso tentar mesmo assim — quem decide é o servidor.</i>")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirmar resgate", callback_data=f"ok_{pkg.id}")],
+        [InlineKeyboardButton("« Escolher outro", callback_data="menu_redeem")],
+    ])
+    await show(update, context, text + f"\n{LINE}", kb)
+
+
+@cooldown
+async def redeem_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Executa o resgate de um pacote (callback ok_<id>)."""
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    pkg_id = update.callback_query.data.split("_", 1)[1]
+    api = get_api(context)
+    try:
+        await show(update, context, "⏳ <b>Resgatando seu pacote...</b>")
+        result = await asyncio.to_thread(api.redeem_package, int(pkg_id))
+        title = str(result.get("title") or "").replace("\n", " ").strip()
+        message = str(result.get("message") or "").strip()
+
+        if looks_like_failure(title, message):
+            return await show(
+                update, context,
+                f"⚠️ <b>O servidor não confirmou o resgate</b>\n{LINE}\n"
+                f"{html.escape(title)}\n{html.escape(message)}",
+                retry_keyboard(),
+            )
+
+        wallet = pkg = None
+        try:
+            wallet, _, packages = await asyncio.to_thread(_redeem_data, api)
+            pkg = next((p for p in packages if str(p.id) == pkg_id), None)
+        except Exception:
+            pass
+
+        text = f"✅ <b>Pacote resgatado!</b>\n{LINE}"
+        if pkg:
+            text += f"\n{unit_icon(pkg.unit)} <b>{html.escape(pkg.offer)}</b> · -{pts(pkg.price)} pts"
+        if wallet:
+            text += f"\n💎 Novo saldo: <b>{pts(wallet.balance)} pts</b>"
+        text += f"\n{LINE}\n<i>{html.escape(message or 'Em instantes ele estará disponível para você.')}</i>"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎁 Resgatar outro", callback_data="menu_redeem")],
+            [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+        ])
+        await show(update, context, text, kb)
+    except AuthError as e:
+        await handle_error(update, context, e)
+    except ApiError as e:
+        await show(
+            update, context,
+            f"❌ <b>Não foi possível resgatar</b>\n{LINE}\n{html.escape(str(e))}", retry_keyboard(),
+        )
+    except Exception as e:
+        await handle_error(update, context, e)
+
+
+@cooldown
+async def redeem_all_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tela de confirmação do resgate em lote (callback redeem_all)."""
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    try:
+        wallet, _, packages = await asyncio.to_thread(_redeem_data, get_api(context))
+    except Exception as e:
+        return await handle_error(update, context, e)
+
+    plan = plan_affordable(packages, wallet.balance)
+    if not plan:
+        return await show(update, context, "❌ Nenhum pacote disponível cabe no seu saldo agora.",
+                          retry_keyboard())
+    total = sum(p.price for p in plan)
+    text = f"📦 <b>Resgatar vários pacotes</b>\n{LINE}\n"
+    for p in plan:
+        text += f"{unit_icon(p.unit)} {html.escape(p.offer)} — <b>{pts(p.price)} pts</b>\n"
+    text += (f"{LINE}\n💎 Custo total: <b>{pts(total)} pts</b>\n"
+             f"💰 Saldo: {pts(wallet.balance)} → <b>{pts(wallet.balance - total)}</b> pts\n"
+             f"<i>Os resgates são feitos um por vez, com pequeno intervalo.</i>")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Confirmar todos", callback_data="redeem_allok")],
+        [InlineKeyboardButton("« Voltar", callback_data="menu_redeem")],
+    ])
+    await show(update, context, text, kb)
+
+
+@cooldown
+async def redeem_all_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Executa o resgate em lote, um por vez, com atraso entre as chamadas."""
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    api = get_api(context)
+    try:
+        await show(update, context, "⏳ <b>Preparando resgates...</b>")
+        wallet, _, packages = await asyncio.to_thread(_redeem_data, api)
+        plan = plan_affordable(packages, wallet.balance)
+        if not plan:
+            return await show(update, context, "❌ Nenhum pacote disponível cabe no seu saldo agora.",
+                              retry_keyboard())
+
+        results: List[Tuple[Package, bool, str]] = []
+        stopped = ""
+        for i, pkg in enumerate(plan, 1):
+            await show(update, context,
+                       f"⏳ <b>Resgatando {i}/{len(plan)}</b>\n{LINE}\n{html.escape(pkg.offer)}...")
+            try:
+                result = await asyncio.to_thread(api.redeem_package, pkg.id)
+            except RateLimited as e:
+                stopped = str(e)
+                break
+            except AuthError:
+                raise
+            except ApiError as e:
+                results.append((pkg, False, str(e)))
+                continue
+            title = str(result.get("title") or "").replace("\n", " ").strip()
+            message = str(result.get("message") or "").strip()
+            ok = not looks_like_failure(title, message)
+            results.append((pkg, ok, message or title))
+            if i < len(plan):
+                await asyncio.sleep(REDEEM_DELAY)
+
+        try:
+            wallet, _, _ = await asyncio.to_thread(_redeem_data, api)
+        except Exception:
+            wallet = None
+
+        ok_count = sum(1 for _, ok, _ in results if ok)
+        text = f"📦 <b>Resgate em lote</b>\n{LINE}\n✅ Sucesso: {ok_count}/{len(plan)}\n"
+        if wallet:
+            text += f"💎 Saldo final: <b>{pts(wallet.balance)} pts</b>\n"
+        text += f"{LINE}\n"
+        for pkg, ok, msg in results:
+            text += f"{'✅' if ok else '❌'} {html.escape(pkg.offer)} — {html.escape(msg[:80])}\n"
+        if stopped:
+            text += f"\n⚠️ <i>Interrompido: {html.escape(stopped)}</i>"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎁 Ver pacotes", callback_data="menu_redeem")],
+            [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+        ])
+        await show(update, context, text, kb)
+    except AuthError as e:
+        await handle_error(update, context, e)
+    except ApiError as e:
+        await show(update, context, f"❌ {html.escape(str(e))}", retry_keyboard())
+    except Exception as e:
+        await handle_error(update, context, e)
+
+
+# ── Resgate automático noturno (opcional, por usuário) ─────────────────
+def _auto_ids(context_or_data) -> List[int]:
+    data = context_or_data.user_data if hasattr(context_or_data, "user_data") else context_or_data
+    return [int(x) for x in data.get("auto_pkgs", [])]
+
+
+def auto_text(context: ContextTypes.DEFAULT_TYPE) -> str:
+    on = bool(context.user_data.get("auto_enabled"))
+    ids = _auto_ids(context)
+    cache = {int(p["id"]): p for p in context.user_data.get("pkg_cache", [])}
+    text = (
+        f"🌙 <b>Resgate automático</b>\n{LINE}\n"
+        f"Status: <b>{'🟢 ativado' if on else '⚪ desativado'}</b>\n"
+        f"Horário: <b>{AUTO_TIME_TXT}</b> (Brasília)\n"
+        f"Pacotes escolhidos: <b>{len(ids)}</b>\n"
+    )
+    for i in ids:
+        p = cache.get(i)
+        if p:
+            text += f"• {html.escape(p['offer'])} — {pts(p['price'])} pts\n"
+        else:
+            text += f"• pacote #{i}\n"
+    text += (f"{LINE}\n<i>Todo dia no horário acima, o bot tenta resgatar só os pacotes que você "
+             f"marcou, se estiverem disponíveis e couberem no seu saldo. "
+             f"Você recebe um resumo aqui no chat.</i>")
+    if context.application.job_queue is None:
+        text += ("\n\n⚠️ <i>Agendador indisponível neste servidor. Instale: "
+                 "pip install \"python-telegram-bot[job-queue]\"</i>")
+    return text
+
+
+def auto_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    on = bool(context.user_data.get("auto_enabled"))
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚪ Desativar" if on else "🟢 Ativar", callback_data="auto_toggle")],
+        [InlineKeyboardButton("📦 Escolher pacotes", callback_data="auto_pick")],
+        [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+    ])
+
+
+@cooldown
+async def auto_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    await show(update, context, auto_text(context), auto_keyboard(context))
+
+
+@cooldown
+async def auto_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    if not context.user_data.get("auto_enabled") and not _auto_ids(context):
+        await ack(update, "Escolha ao menos um pacote primeiro.")
+        return await auto_pick_render(update, context)
+    context.user_data["auto_enabled"] = not context.user_data.get("auto_enabled")
+    await show(update, context, auto_text(context), auto_keyboard(context))
+
+
+def auto_pick_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    chosen = set(_auto_ids(context))
+    buttons = []
+    for p in sorted(context.user_data.get("pkg_cache", []), key=lambda x: (x["price"], x["id"])):
+        mark = "☑️" if int(p["id"]) in chosen else "⬜"
+        buttons.append(InlineKeyboardButton(
+            f"{mark} {p['offer']} · {pts(p['price'])}", callback_data=f"autopkg_{p['id']}"
+        ))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton("✔️ Pronto", callback_data="auto_menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def auto_pick_render(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (f"📦 <b>Pacotes do resgate automático</b>\n{LINE}\n"
+            f"Toque para marcar/desmarcar. Preço em pontos.")
+    await show(update, context, text, auto_pick_keyboard(context))
+
+
+@cooldown
+async def auto_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    try:
+        _, packages = await asyncio.to_thread(get_api(context).get_packages)
+    except Exception as e:
+        return await handle_error(update, context, e)
+    context.user_data["pkg_cache"] = [
+        {"id": p.id, "offer": p.offer, "price": p.price} for p in packages
+    ]
+    await auto_pick_render(update, context)
+
+
+async def auto_pkg_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Marca/desmarca um pacote usando o cache (sem chamar a API)."""
+    await ack(update)
+    pid = int(update.callback_query.data.split("_", 1)[1])
+    ids = _auto_ids(context)
+    if pid in ids:
+        ids.remove(pid)
+    else:
+        ids.append(pid)
+    context.user_data["auto_pkgs"] = ids
+    if not ids:
+        context.user_data["auto_enabled"] = False
+    await auto_pick_render(update, context)
+
+
+# ── Auto Vídeos (madrugada) ───────────────────────────────────────────────
+def video_text(context: ContextTypes.DEFAULT_TYPE) -> str:
+    on = bool(context.user_data.get("video_enabled"))
+    watched_today = context.user_data.get("video_watched_today", 0)
+    last_date = context.user_data.get("video_last_date", "")
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    if last_date != today:
+        watched_today = 0
+    text = (
+        f"🎬 <b>Auto Vídeos (madrugada)</b>\n{LINE}\n"
+        f"Status: <b>{'🟢 ativado' if on else '⚪ desativado'}</b>\n"
+        f"Horário: <b>{AUTO_VIDEO_TIME_TXT}</b> (Brasília)\n"
+        f"Limite diário: <b>{VIDEO_DAILY_LIMIT}</b> vídeos\n"
+        f"Assistidos hoje: <b>{watched_today}/{VIDEO_DAILY_LIMIT}</b>\n"
+        f"Intervalo: <b>{int(VIDEO_MIN_DELAY)}-{int(VIDEO_MAX_DELAY)}s</b> (aleatório)\n"
+        f"{LINE}\n<i>Todo dia na madrugada, o bot assiste vídeos premiados "
+        f"automáticamente com proteções anti-ban: delays aleatórios, "
+        f"limite diário, simulação humana. Você recebe resumo aqui.</i>"
+    )
+    if context.application.job_queue is None:
+        text += ("\n\n⚠️ <i>Agendador indisponível. Instale: "
+                 "pip install \"python-telegram-bot[job-queue]\"</i>")
+    return text
+
+
+def video_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    on = bool(context.user_data.get("video_enabled"))
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("⚪ Desativar" if on else "🟢 Ativar", callback_data="video_toggle")],
+        [InlineKeyboardButton("🔧 Configurar limite", callback_data="video_config")],
+        [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+    ])
+
+
+@cooldown
+async def video_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    await show(update, context, video_text(context), video_keyboard(context))
+
+
+@cooldown
+async def video_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    context.user_data["video_enabled"] = not context.user_data.get("video_enabled")
+    await show(update, context, video_text(context), video_keyboard(context))
+
+
+@cooldown
+async def video_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not is_logged(context):
+        return await need_login(update, context)
+    # Simples: alterna entre alguns presets de limite
+    presets = [10, 20, 30, 50]
+    current = VIDEO_DAILY_LIMIT
+    try:
+        idx = presets.index(current)
+        new_limit = presets[(idx + 1) % len(presets)]
+    except ValueError:
+        new_limit = presets[1]
+    # Salva no user_data para persistir (override do .env para este usuário)
+    context.user_data["video_daily_limit"] = new_limit
+    await ack(update, f"Limite diário alterado para {new_limit} vídeos")
+    await show(update, context, video_text(context), video_keyboard(context))
+
+
+def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wallet]]:
+    """Roda em thread: assiste vídeos com proteções anti-ban."""
+    import random
+    wallet = api.get_wallet()
+    report: List[Tuple[str, bool, str]] = []
+
+    # Limite efetivo (pode ser override por usuário)
+    limit = VIDEO_DAILY_LIMIT
+
+    for i in range(limit):
+        # Delay aleatório entre vídeos (simula humano)
+        if i > 0:
+            delay = random.uniform(VIDEO_MIN_DELAY, VIDEO_MAX_DELAY)
+            # Pequena chance de pausa maior (como humano parando para ler)
+            if random.random() < 0.1:
+                delay += random.uniform(60, 180)
+            time.sleep(delay)
+
+        try:
+            result = api.watch_video()
+        except RateLimited as e:
+            report.append(("Vídeo", False, f"Rate limited: {e}"))
+            break
+        except AuthError:
+            raise
+        except ApiError as e:
+            report.append((f"Vídeo #{i+1}", False, str(e)))
+            continue
+        except Exception as e:
+            report.append((f"Vídeo #{i+1}", False, f"Erro: {e}"))
+            continue
+
+        title = str(result.get("title") or "").replace("\n", " ").strip()
+        message = str(result.get("message") or "").strip()
+        ok = not looks_like_failure(title, message)
+        reward = ""
+        # Tenta extrair pontos ganhos da resposta
+        if isinstance(result, dict):
+            for k in ("points", "reward", "credits", "balance", "earned"):
+                if k in result and result[k]:
+                    reward = f" (+{result[k]} pts)"
+                    break
+        report.append((f"Vídeo #{i+1}{reward}", ok, message or title or "OK"))
+
+        # Simula comportamento humano: às vezes para antes do limite
+        if ok and random.random() < 0.02:  # 2% chance de parar cedo
+            break
+
+    try:
+        wallet = api.get_wallet()
+    except Exception:
+        wallet = None
+    return report, wallet
+
+
+async def auto_video_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Job diário madrugada: assiste vídeos para usuários com auto-vídeo ativo."""
+    import random
+    app = context.application
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+
+    for uid, data in list(app.user_data.items()):
+        token = data.get("auth_token")
+        if not (data.get("video_enabled") and token):
+            continue
+
+        # Reset contador diário se novo dia
+        if data.get("video_last_date") != today:
+            data["video_watched_today"] = 0
+            data["video_last_date"] = today
+
+        watched = data.get("video_watched_today", 0)
+        limit = data.get("video_daily_limit", VIDEO_DAILY_LIMIT)
+        remaining = max(0, limit - watched)
+
+        if remaining <= 0:
+            continue
+
+        api = PrezaoAPI(token, on_token=lambda t, d=data: d.__setitem__("auth_token", t))
+        try:
+            report, wallet = await asyncio.to_thread(_video_run, api)
+        except AuthError:
+            data["video_enabled"] = False
+            msg = "🎬 Auto Vídeos desativado: sessão expirou. Entre de novo e reative."
+        except Exception as e:
+            logger.warning("Auto-vídeo falhou para %s: %s", uid, e)
+            msg = f"🎬 Auto Vídeos não executou: {html.escape(str(e))}"
+        else:
+            ok_count = sum(1 for _, o, _ in report if o)
+            watched_now = len(report)
+            data["video_watched_today"] = watched + watched_now
+
+            msg = f"🎬 <b>Auto Vídeos (madrugada)</b>\n{LINE}\n✅ {ok_count}/{watched_now} vídeos assistidos\n"
+            for desc, o, m in report:
+                msg += f"{'✅' if o else '❌'} {html.escape(desc)} — {html.escape(m[:60])}\n"
+            if wallet:
+                msg += f"{LINE}\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+            msg += f"\n{LINE}\n📊 Total hoje: {data['video_watched_today']}/{limit}"
+
+        try:
+            await app.bot.send_message(uid, msg, parse_mode=HTML)
+        except Exception as e:
+            logger.info("Não consegui avisar %s: %s", uid, e)
+
+        # Gap entre usuários + variação aleatória (anti-ban)
+        await asyncio.sleep(USER_GAP + random.uniform(5, 15))
+
+
+def _auto_run(api: PrezaoAPI, ids: List[int]) -> Tuple[List[Tuple[str, bool, str]], Optional[Wallet]]:
+    """Roda em thread: resgata os pacotes escolhidos que estão disponíveis e cabem no saldo."""
+    wallet, _, packages = _redeem_data(api)
+    by_id = {p.id: p for p in packages}
+    balance = wallet.balance
+    report: List[Tuple[str, bool, str]] = []
+    first = True
+    for pid in ids:
+        pkg = by_id.get(pid)
+        if not pkg:
+            report.append((f"#{pid}", False, "não está mais na lista"))
+            continue
+        if not pkg.available:
+            report.append((pkg.offer, False, pkg.block_note or "indisponível"))
+            continue
+        if pkg.price > balance:
+            report.append((pkg.offer, False, "saldo insuficiente"))
+            continue
+        if not first:
+            time.sleep(REDEEM_DELAY)
+        first = False
+        try:
+            result = api.redeem_package(pkg.id)
+        except RateLimited as e:
+            report.append((pkg.offer, False, str(e)))
+            break
+        except AuthError:
+            raise
+        except ApiError as e:
+            report.append((pkg.offer, False, str(e)))
+            continue
+        title = str(result.get("title") or "").replace("\n", " ").strip()
+        message = str(result.get("message") or "").strip()
+        ok = not looks_like_failure(title, message)
+        report.append((pkg.offer, ok, message or title))
+        if ok:
+            balance -= pkg.price
+    try:
+        wallet = api.get_wallet()
+    except Exception:
+        wallet = None
+    return report, wallet
+
+
+async def auto_redeem_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Job diário: percorre os usuários com auto-resgate ativo, um por vez."""
+    app = context.application
+    for uid, data in list(app.user_data.items()):
+        ids = _auto_ids(data)
+        token = data.get("auth_token")
+        if not (data.get("auto_enabled") and ids and token):
+            continue
+
+        api = PrezaoAPI(token, on_token=lambda t, d=data: d.__setitem__("auth_token", t))
+        try:
+            report, wallet = await asyncio.to_thread(_auto_run, api, ids)
+        except AuthError:
+            data["auto_enabled"] = False
+            msg = "🌙 Resgate automático desativado: sua sessão expirou. Entre de novo e reative."
+        except Exception as e:
+            logger.warning("Auto-resgate falhou para %s: %s", uid, e)
+            msg = f"🌙 Resgate automático não executou: {html.escape(str(e))}"
+        else:
+            ok = sum(1 for _, o, _ in report if o)
+            msg = f"🌙 <b>Resgate automático</b>\n{LINE}\n✅ {ok}/{len(report)} resgatados\n"
+            for offer, o, m in report:
+                msg += f"{'✅' if o else '❌'} {html.escape(offer)} — {html.escape(m[:80])}\n"
+            if wallet:
+                msg += f"{LINE}\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+        try:
+            await app.bot.send_message(uid, msg, parse_mode=HTML)
+        except Exception as e:
+            logger.info("Não consegui avisar %s: %s", uid, e)
+        await asyncio.sleep(USER_GAP)
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Exceção não tratada", exc_info=context.error)
+
+
+# ── Main ────────────────────────────────────────────────────────────────
+def main():
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
+    if not X_API_TOKEN:
+        logger.warning("X_API_TOKEN não definido no .env — se o envio do SMS for recusado, defina-o.")
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .persistence(PicklePersistence(filepath=PERSISTENCE_FILE))
+        .build()
+    )
+
+    login_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(menu_login, pattern="^menu_login$")],
+        states={
+            LOGIN_PHONE: [
+                CallbackQueryHandler(login_token_prompt, pattern="^login_token$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, login_phone),
+            ],
+            LOGIN_CODE: [
+                CallbackQueryHandler(login_resend, pattern="^login_resend$"),
+                CallbackQueryHandler(menu_login, pattern="^menu_login$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, login_code),
+            ],
+            LOGIN_TOKEN: [MessageHandler(filters.TEXT & ~filters.COMMAND, login_token)],
+        },
+        fallbacks=[
+            CommandHandler("start", start),
+            CallbackQueryHandler(menu_main, pattern="^menu_main$"),
+            CallbackQueryHandler(menu_close, pattern="^menu_close$"),
+        ],
+        allow_reentry=True,
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(login_conv)
+    app.add_handler(CallbackQueryHandler(menu_main, pattern="^menu_main$"))
+    app.add_handler(CallbackQueryHandler(menu_logout, pattern="^menu_logout$"))
+    app.add_handler(CallbackQueryHandler(menu_wallet, pattern="^menu_wallet$"))
+    app.add_handler(CallbackQueryHandler(menu_redeem, pattern="^menu_redeem$"))
+    app.add_handler(CallbackQueryHandler(menu_close, pattern="^menu_close$"))
+    app.add_handler(CallbackQueryHandler(redeem_all_confirm, pattern="^redeem_all$"))
+    app.add_handler(CallbackQueryHandler(redeem_all_do, pattern="^redeem_allok$"))
+    app.add_handler(CallbackQueryHandler(redeem_confirm, pattern=r"^redeem_\d+$"))
+    app.add_handler(CallbackQueryHandler(redeem_do, pattern=r"^ok_\d+$"))
+    app.add_handler(CallbackQueryHandler(auto_menu, pattern="^auto_menu$"))
+    app.add_handler(CallbackQueryHandler(auto_toggle, pattern="^auto_toggle$"))
+    app.add_handler(CallbackQueryHandler(auto_pick, pattern="^auto_pick$"))
+    app.add_handler(CallbackQueryHandler(auto_pkg_toggle, pattern=r"^autopkg_\d+$"))
+    app.add_handler(CallbackQueryHandler(video_menu, pattern="^video_menu$"))
+    app.add_handler(CallbackQueryHandler(video_toggle, pattern="^video_toggle$"))
+    app.add_handler(CallbackQueryHandler(video_config, pattern="^video_config$"))
+    app.add_error_handler(on_error)
+
+    if app.job_queue is not None:
+        app.job_queue.run_daily(auto_redeem_job, time=AUTO_TIME, name="auto_redeem")
+        app.job_queue.run_daily(auto_video_job, time=AUTO_VIDEO_TIME, name="auto_video")
+        logger.info("Resgate automático agendado para %s (Brasília).", AUTO_TIME_TXT)
+    else:
+        logger.warning('JobQueue indisponível. Para o resgate automático: '
+                       'pip install "python-telegram-bot[job-queue]"')
+
+    logger.info("Bot iniciado! Deixe esta janela aberta. Ctrl+C para parar.")
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        traceback.print_exc()
+        hint = ""
+        if "InvalidToken" in type(exc).__name__ or "Unauthorized" in type(exc).__name__:
+            hint = "\nO token do bot é inválido. Confira o BOT_TOKEN no arquivo .env."
+        elif "NetworkError" in type(exc).__name__ or "TimedOut" in type(exc).__name__:
+            hint = "\nSem conexão com o Telegram. Verifique a internet/VPN."
+        fatal(f"O bot parou por erro: {exc}{hint}")
