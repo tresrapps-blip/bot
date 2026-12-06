@@ -57,6 +57,7 @@ def fatal(msg: str) -> None:
 try:
     import requests
     from dotenv import load_dotenv
+    from flask import Flask
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
     from telegram.constants import ParseMode
     from telegram.error import BadRequest, RetryAfter
@@ -1532,6 +1533,20 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Exceção não tratada", exc_info=context.error)
 
 
+# ── Servidor web para o Render (mantém o serviço acordado) ─────────────
+web_app = Flask(__name__)
+
+
+@web_app.route("/")
+def _health():
+    return "Bot está rodando!", 200
+
+
+def _run_web() -> None:
+    port = int(os.environ.get("PORT", "8080"))
+    web_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+
 # ── Main ────────────────────────────────────────────────────────────────
 def main():
     try:
@@ -1598,6 +1613,10 @@ def main():
     else:
         logger.warning('JobQueue indisponível. Para o resgate automático: '
                        'pip install "python-telegram-bot[job-queue]"')
+
+    # ── Inicia o "site falso" para o Render não dormir ──
+    threading.Thread(target=_run_web, daemon=True).start()
+    logger.info("Servidor web de saúde iniciado na porta %s.", os.environ.get("PORT", "8080"))
 
     logger.info("Bot iniciado! Deixe esta janela aberta. Ctrl+C para parar.")
     app.run_polling(drop_pending_updates=True)
