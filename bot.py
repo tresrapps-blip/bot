@@ -34,7 +34,7 @@ EXCLUSIVA DO USUÁRIO.
 ═══════════════════════════════════════════════════════════════════════════════
 Sistema de licenciamento:
 - Teste grátis de 3 dias automático no primeiro /start
-- Licença paga de 30 dias por R$ 7,99 via Pix (Mercado Pago)
+- Licença paga de 30 dias por R$ 7,90 via Pix (Mercado Pago)
 - Painel HTML em /?token=PANEL_TOKEN para monitorar usuários e liberar/revogar
 - Webhook em /webhook/mercadopago para confirmar pagamentos
 ═══════════════════════════════════════════════════════════════════════════════
@@ -45,6 +45,7 @@ Fluxo da API Prezao (inalterado):
   3) GET  /{uuid}/hmld                                   -> carteira (wallet.balance, em PONTOS)
   4) GET  /{uuid}/przl/v2                                -> pacotes (price também em pontos)
   5) POST /{uuid}/wtdr   {"packageId": 5, "destinationMsisdn": null}  -> resgata o pacote
+  6) POST /{uuid}/video/watch                            -> assistir vídeo para ganhar pontos
 """
 
 import asyncio
@@ -54,6 +55,7 @@ import html
 import json
 import logging
 import os
+import random
 import re
 import sys
 import threading
@@ -61,7 +63,7 @@ import time
 import traceback
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta, timezone
 from datetime import time as dtime
 from pathlib import Path
@@ -129,7 +131,7 @@ if not BOT_TOKEN or "coloque" in BOT_TOKEN:
         "BOT_TOKEN não encontrado.\n\n"
         f"Procurei o arquivo em: {ENV_FILE}\n"
         f"O arquivo existe? {'sim' if ENV_FILE.exists() else 'NÃO'}\n\n"
-        "O arquivo precisa se chamar exatamente .env (sem .txt no final), ficar na mesma\n"
+        "O arquivo precisa se chamar exatamente .env (sem .txt no final), ficar na mesma"
         "pasta do bot.py e ter a linha: BOT_TOKEN=seu_token"
     )
 
@@ -138,15 +140,18 @@ UUID = os.getenv("PREZAO_UUID", "39dd54c0-9ea1-4708-a9c5-5120810b3b72")
 APP_VERSION = os.getenv("APP_VERSION", "3.6.10")
 X_API_TOKEN = (os.getenv("X_API_TOKEN") or "").strip()
 if not X_API_TOKEN and sys.stdin and sys.stdin.isatty():
-    print(
-        "\nX_API_TOKEN não definido. Sem ele o servidor pode ignorar o envio do SMS.\n"
-        "Pegue no navegador: DevTools > Network > requisição 'pnde' > Request Headers > X-API-TOKEN"
-    )
-    X_API_TOKEN = input("Cole o X-API-TOKEN (ou ENTER para pular): ").strip().strip("\"'")
-    if X_API_TOKEN:
-        with open(ENV_FILE, "a", encoding="utf-8") as fh:
-            fh.write(f"X_API_TOKEN={X_API_TOKEN}\n")
-        print("X_API_TOKEN salvo no .env")
+    try:
+        print(
+            "\nX_API_TOKEN não definido. Sem ele o servidor pode ignorar o envio do SMS.\n"
+            "Pegue no navegador: DevTools > Network > requisição 'pnde' > Request Headers > X-API-TOKEN"
+        )
+        X_API_TOKEN = input("Cole o X-API-TOKEN (ou ENTER para pular): ").strip().strip("\"'")
+        if X_API_TOKEN:
+            with open(ENV_FILE, "a", encoding="utf-8") as fh:
+                fh.write(f"X_API_TOKEN={X_API_TOKEN}\n")
+            print("X_API_TOKEN salvo no .env")
+    except EOFError:
+        pass
 
 PERSISTENCE_FILE = os.getenv("PERSISTENCE_FILE", str(BASE_DIR / "bot_data.pkl"))
 TIMEOUT = 30
@@ -180,7 +185,7 @@ VIDEO_MAX_DELAY = float(os.getenv("VIDEO_MAX_DELAY", "120"))
 
 # ── Licenciamento ──────────────────────────────────────────────────────
 MP_TOKEN = (os.getenv("MERCADO_PAGO_ACCESS_TOKEN") or "").strip()
-LICENSE_PRICE = float(os.getenv("LICENSE_PRICE_BRL", "7.99"))
+LICENSE_PRICE = float(os.getenv("LICENSE_PRICE_BRL", "7.90"))
 LICENSE_DAYS = int(os.getenv("LICENSE_DAYS", "30"))
 TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3"))
 ADMIN_TOKEN = (os.getenv("ADMIN_TOKEN") or "admin").strip()
@@ -195,6 +200,10 @@ if mercadopago and MP_TOKEN:
 
 LICENSE_FILE = BASE_DIR / "licenses.json"
 _license_lock = threading.Lock()
+
+# Arquivo de log de resgates e vídeos
+LOG_FILE = Path(r"C:\Users\Rerison\Downloads\captura-ia-20261206234546.md")
+_log_lock = threading.Lock()
 
 
 def _load_licenses() -> Dict[str, Any]:
@@ -286,6 +295,19 @@ def license_revoke(user_id: int) -> None:
 
 def license_kind(user_id: int) -> str:
     return str(license_get(user_id).get("type") or "")
+
+
+def license_remaining_days(user_id: int) -> int:
+    """Retorna dias restantes da licença (negativo se expirada)."""
+    lic = license_get(user_id)
+    exp = lic.get("expires_at")
+    if not exp:
+        return -999
+    try:
+        dt = datetime.fromisoformat(exp)
+        return (dt - datetime.now(timezone.utc)).days
+    except Exception:
+        return -999
 
 
 HEADERS = {
@@ -393,6 +415,7 @@ class Wallet:
     user_id: str = ""
     display: str = ""
     expires: str = ""
+    internet_mb: int = 0  # Internet disponível em MB
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -539,11 +562,22 @@ class PrezaoAPI:
         data = _json(self._request("GET", f"/{UUID}/hmld"))
         w = data.get("wallet") or {}
         info = data.get("nomadInfo") or {}
+        nomad = info.get("nomad") or {}
+        # Extrai internet disponível do nomad.wifi ou sponsored
+        internet_mb = 0
+        if isinstance(nomad, dict):
+            wifi = nomad.get("wifi") or {}
+            if isinstance(wifi, dict):
+                internet_mb = _int(wifi.get("remaining") or wifi.get("available") or 0)
+            sponsored = nomad.get("sponsored") or {}
+            if isinstance(sponsored, dict):
+                internet_mb += _int(sponsored.get("remaining") or sponsored.get("available") or 0)
         return Wallet(
             balance=_int(w.get("balance")),
             user_id=str(w.get("userId") or ""),
             display=str(info.get("displayName") or ""),
             expires=str(w.get("expirationDate") or ""),
+            internet_mb=internet_mb,
         )
 
     def get_packages(self) -> Tuple[Summary, List[Package]]:
@@ -623,11 +657,12 @@ def unit_title(unit: str) -> str:
     return UNIT_TITLE.get(unit, "Outros")
 
 
-def bar(used: int, limit: int, width: int = 5) -> str:
+def bar(used: int, limit: int, width: int = 10) -> str:
+    """Barra de progresso moderna com blocos."""
     if limit <= 0:
-        return ""
+        return "▱" * width
     filled = max(0, min(width, round(used / limit * width)))
-    return "▰" * filled + "▱" * (width - filled)
+    return "█" * filled + "░" * (width - filled)
 
 
 def fmt_date(iso: str) -> str:
@@ -637,25 +672,36 @@ def fmt_date(iso: str) -> str:
         return ""
 
 
+def fmt_internet(mb: int) -> str:
+    """Formata internet em MB/GB."""
+    if mb >= 1024:
+        return f"{mb/1024:.1f} GB".replace(".", ",")
+    return f"{mb} MB"
+
+
 def license_text(user_id: int) -> str:
     lic = license_get(user_id)
     exp = lic.get("expires_at")
     kind = lic.get("type") or ""
+    remaining = license_remaining_days(user_id)
     if exp:
         try:
             dt = datetime.fromisoformat(exp)
             local = dt.astimezone(TZ)
-            remaining = (dt - datetime.now(timezone.utc)).days
             if dt > datetime.now(timezone.utc):
-                label = "🎁 <b>Teste grátis</b>" if kind == "trial" else "✅ <b>Licença ativa</b>"
-                extra = (
-                    "\n\n<i>Seu teste termina em breve. Pague para não perder o acesso.</i>"
-                    if kind == "trial" else ""
-                )
+                label = "🎁 <b>Período de teste (3 dias)</b>" if kind == "trial" else "✅ <b>Licença ativa</b>"
+                trial_warning = ""
+                if kind == "trial":
+                    trial_warning = (
+                        f"\n\n⚠️ <b>Aviso:</b> Você está no período de teste gratuito de <b>3 dias</b>.\n"
+                        f"Após esse período, o valor é de <b>R$ 7,90 por 30 dias</b>.\n"
+                        f"Dias restantes de teste: <b>{max(0, remaining)}</b>"
+                    )
+                else:
+                    trial_warning = f"\n\n⏳ Dias restantes de licença: <b>{max(0, remaining)}</b>"
                 return (
                     f"{label}\n{LINE}\n"
-                    f"📅 Válida até: <b>{local.strftime('%d/%m/%Y %H:%M')}</b>\n"
-                    f"⏳ Dias restantes: <b>{max(0, remaining)}</b>{extra}"
+                    f"📅 Válida até: <b>{local.strftime('%d/%m/%Y %H:%M')}</b>{trial_warning}"
                 )
         except Exception:
             pass
@@ -663,13 +709,15 @@ def license_text(user_id: int) -> str:
         f"🔒 <b>Acesso bloqueado</b>\n{LINE}\n"
         f"Este bot é pago. Ative sua licença para continuar usando.\n\n"
         f"💳 Valor: <b>R$ {LICENSE_PRICE:.2f}</b>\n"
-        f"📆 Duração: <b>{LICENSE_DAYS} dias</b>"
+        f"📆 Duração: <b>{LICENSE_DAYS} dias</b>\n\n"
+        f"⚠️ <b>Período de teste:</b> 3 dias grátis no primeiro acesso.\n"
+        f"Após o teste: <b>R$ 7,90 / 30 dias</b>."
     )
 
 
 def license_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💳 Pagar com Pix", callback_data="license_pay")],
+        [InlineKeyboardButton("💳 Pagar com Pix (R$ 7,90/30d)", callback_data="license_pay")],
         [InlineKeyboardButton("🔄 Já paguei — verificar", callback_data="license_check")],
         [InlineKeyboardButton("✖️ Fechar", callback_data="menu_close")],
     ])
@@ -683,11 +731,10 @@ def main_menu_keyboard(logged: bool) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("✖️ Fechar", callback_data="menu_close")],
         ])
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎁 Resgatar pacote", callback_data="menu_redeem")],
-        [InlineKeyboardButton("💰 Carteira", callback_data="menu_wallet"),
-         InlineKeyboardButton("🔄 Atualizar", callback_data="menu_main")],
+        [InlineKeyboardButton("🎁 Resgatar pacotes", callback_data="menu_redeem")],
+        [InlineKeyboardButton("💰 Saldo", callback_data="menu_wallet")],
         [InlineKeyboardButton("🌙 Resgate automático", callback_data="auto_menu")],
-        [InlineKeyboardButton("🎬 Auto Vídeos", callback_data="video_menu")],
+        [InlineKeyboardButton("🎬 Gerar moedas (vídeos)", callback_data="video_menu")],
         [InlineKeyboardButton("🚪 Sair", callback_data="menu_logout"),
          InlineKeyboardButton("✖️ Fechar", callback_data="menu_close")],
     ])
@@ -712,25 +759,44 @@ def code_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def home_text(wallet: Optional[Wallet], summary: Optional[Summary], logged: bool) -> str:
+def home_text(wallet: Optional[Wallet], summary: Optional[Summary], logged: bool, user_id: int = 0) -> str:
     head = f"✨ <b>{APP_NAME}</b>\n{LINE}"
     if not logged:
         return (f"{head}\n👋 Olá! Entre com seu número para resgatar pacotes "
                 f"direto por aqui.\n{LINE}")
+
+    # Info de licença
+    remaining = license_remaining_days(user_id)
+    lic_kind = license_kind(user_id)
+    lic_info = ""
+    if lic_kind == "trial":
+        lic_info = f"\n🎁 <b>Teste grátis:</b> {max(0, remaining)} dia(s) restante(s)"
+    elif lic_kind == "paid":
+        lic_info = f"\n✅ <b>Licença ativa:</b> {max(0, remaining)} dia(s) restante(s)"
+
     body = ""
     if wallet:
-        body += f"\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+        body += f"\n💎 Moedas: <b>{pts(wallet.balance)}</b>"
+        body += f"\n🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>"
         if wallet.display:
             body += f"\n📱 Linha: <code>{html.escape(wallet.display)}</code>"
     if summary and summary.limit:
         body += f"\n📅 Hoje: {bar(summary.used, summary.limit)} <b>{summary.used}/{summary.limit}</b>"
     if not body:
         body = "\n✅ Você está conectado."
-    return f"{head}{body}\n{LINE}\n<i>Escolha uma opção 👇</i>"
+    return f"{head}{body}{lic_info}\n{LINE}\n<i>Escolha uma opção 👇</i>"
 
 
-def fmt_wallet(w: Wallet, s: Optional[Summary] = None) -> str:
-    text = f"💰 <b>Carteira</b>\n{LINE}\n💎 Saldo: <b>{pts(w.balance)} pts</b>"
+def fmt_wallet(w: Wallet, s: Optional[Summary] = None, user_id: int = 0) -> str:
+    remaining = license_remaining_days(user_id)
+    lic_kind = license_kind(user_id)
+    lic_info = ""
+    if lic_kind == "trial":
+        lic_info = f"\n🎁 <b>Teste grátis:</b> {max(0, remaining)} dia(s)"
+    elif lic_kind == "paid":
+        lic_info = f"\n✅ <b>Licença ativa:</b> {max(0, remaining)} dia(s)"
+
+    text = f"💰 <b>Saldo da Conta</b>\n{LINE}\n💎 Moedas: <b>{pts(w.balance)}</b>\n🌐 Internet: <b>{fmt_internet(w.internet_mb)}</b>"
     if w.display:
         text += f"\n📱 Linha: <code>{html.escape(w.display)}</code>"
     exp = fmt_date(w.expires)
@@ -738,7 +804,24 @@ def fmt_wallet(w: Wallet, s: Optional[Summary] = None) -> str:
         text += f"\n⏳ Pontos válidos até <b>{exp}</b>"
     if s and s.limit:
         text += f"\n📅 Hoje: {bar(s.used, s.limit)} <b>{s.used}/{s.limit}</b>"
-    return text + f"\n{LINE}"
+    text += f"{lic_info}\n{LINE}"
+    return text
+
+
+# ── Log de atividades para arquivo ──────────────────────────────────────
+def log_activity(user_id: int, action: str, details: str, success: bool = True) -> None:
+    """Registra atividade no arquivo de log markdown."""
+    try:
+        with _log_lock:
+            timestamp = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+            status = "✅" if success else "❌"
+            entry = f"\n## {timestamp} | User {user_id} | {status} {action}\n\n{details}\n"
+            # Garante que o arquivo existe
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(entry)
+    except Exception as e:
+        logger.warning("Falha ao escrever log: %s", e)
 
 
 async def safe_delete(message) -> None:
@@ -793,7 +876,6 @@ def cooldown(fn):
             return None
         _last_action[uid] = now
         return await fn(update, context, *args, **kwargs)
-
     return wrapper
 
 
@@ -858,6 +940,7 @@ def _dash_data(api: PrezaoAPI) -> Tuple[Wallet, Summary]:
 async def render_home(update: Update, context: ContextTypes.DEFAULT_TYPE, notice: str = ""):
     logged = is_logged(context)
     wallet = summary = None
+    user_id = update.effective_user.id if update.effective_user else 0
     if logged:
         try:
             wallet, summary = await asyncio.wait_for(
@@ -865,7 +948,7 @@ async def render_home(update: Update, context: ContextTypes.DEFAULT_TYPE, notice
             )
         except Exception as e:
             logger.info("Painel sem dados: %s", e)
-    text = home_text(wallet, summary, logged)
+    text = home_text(wallet, summary, logged, user_id)
     if notice:
         text = f"{notice}\n\n{text}"
     await show(update, context, text, main_menu_keyboard(logged))
@@ -904,7 +987,7 @@ async def menu_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def menu_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await ack(update)
-    for key in ("auth_token", "msisdn", "pin_token", "auto_enabled"):
+    for key in ("auth_token", "msisdn", "pin_token", "auto_enabled", "video_enabled"):
         context.user_data.pop(key, None)
     await render_home(update, context, notice="🚪 Você saiu da conta.")
 
@@ -1198,7 +1281,7 @@ def plan_affordable(packages: List[Package], balance: int) -> List[Package]:
 
 
 def packages_text(wallet: Wallet, summary: Summary, packages: List[Package]) -> str:
-    text = f"🎁 <b>Resgatar pacote</b>\n{LINE}\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+    text = f"🎁 <b>Resgatar pacotes</b>\n{LINE}\n💎 Moedas: <b>{pts(wallet.balance)}</b>\n🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>"
     if summary.limit:
         text += f"\n📅 Hoje: {bar(summary.used, summary.limit)} <b>{summary.used}/{summary.limit}</b>"
     if summary.details:
@@ -1206,7 +1289,7 @@ def packages_text(wallet: Wallet, summary: Summary, packages: List[Package]) -> 
     for title, items in sorted_groups(packages):
         text += f"\n\n{unit_icon(items[0].unit)} <b>{title}</b>"
         for p in items:
-            line = f"\n{'✅' if p.available else '🔒'} {html.escape(p.offer)} — <b>{pts(p.price)} pts</b>"
+            line = f"\n{'✅' if p.available else '🔒'} {html.escape(p.offer)} — <b>{pts(p.price)} moedas</b>"
             if not p.available and p.block_note:
                 line += f"  <i>({html.escape(p.block_note)})</i>"
             text += line
@@ -1219,19 +1302,18 @@ def packages_keyboard(packages: List[Package], balance: int) -> InlineKeyboardMa
         for p in items:
             icon = unit_icon(p.unit) if p.available else "🔒"
             buttons.append(InlineKeyboardButton(
-                f"{icon} {p.offer} · {pts(p.price)} pts", callback_data=f"redeem_{p.id}"
+                f"{icon} {p.offer} · {pts(p.price)}", callback_data=f"redeem_{p.id}"
             ))
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     plan = plan_affordable(packages, balance)
     if len(plan) > 1:
         rows.append([InlineKeyboardButton(
-            f"📦 Resgatar vários ({len(plan)}) · {pts(sum(p.price for p in plan))} pts",
+            f"📦 Resgatar vários ({len(plan)}) · {pts(sum(p.price for p in plan))}",
             callback_data="redeem_all",
         )])
 
-    rows.append([InlineKeyboardButton("🔄 Atualizar", callback_data="menu_redeem"),
-                 InlineKeyboardButton("🏠 Início", callback_data="menu_main")])
+    rows.append([InlineKeyboardButton("🏠 Início", callback_data="menu_main")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -1257,12 +1339,12 @@ async def menu_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await need_login(update, context)
     try:
         wallet, summary = await asyncio.to_thread(_dash_data, get_api(context))
+        uid = update.effective_user.id
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("🎁 Resgatar pacote", callback_data="menu_redeem"),
-             InlineKeyboardButton("🔄 Atualizar", callback_data="menu_wallet")],
+            [InlineKeyboardButton("🎁 Resgatar pacotes", callback_data="menu_redeem")],
             [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
         ])
-        await show(update, context, fmt_wallet(wallet, summary), kb)
+        await show(update, context, fmt_wallet(wallet, summary, uid), kb)
     except Exception as e:
         await handle_error(update, context, e)
 
@@ -1280,11 +1362,12 @@ async def menu_redeem(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await handle_error(update, context, e)
 
     if not packages:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Atualizar", callback_data="menu_redeem"),
-                                    InlineKeyboardButton("🏠 Início", callback_data="menu_main")]])
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("🏠 Início", callback_data="menu_main")
+        ]])
         return await show(
             update, context,
-            f"📭 <b>Nenhum pacote retornado agora.</b>\n{LINE}\nTente atualizar em instantes.", kb,
+            f"📭 <b>Nenhum pacote disponível no momento.</b>\n{LINE}\nTente novamente mais tarde.", kb,
         )
     await show(update, context, packages_text(wallet, summary, packages),
                packages_keyboard(packages, wallet.balance))
@@ -1309,8 +1392,8 @@ async def redeem_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if wallet.balance < pkg.price:
         return await show(
             update, context,
-            f"💸 <b>Saldo insuficiente</b>\n{LINE}\n"
-            f"Você tem <b>{pts(wallet.balance)} pts</b> e este pacote custa <b>{pts(pkg.price)} pts</b>.",
+            f"💸 <b>Moedas insuficientes</b>\n{LINE}\n"
+            f"Você tem <b>{pts(wallet.balance)}</b> moedas e este pacote custa <b>{pts(pkg.price)}</b> moedas.",
             retry_keyboard(),
         )
     text = (
@@ -1320,8 +1403,8 @@ async def redeem_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if pkg.note:
         text += f"⏱ {html.escape(pkg.note)}\n"
     text += (
-        f"💎 Custo: <b>{pts(pkg.price)} pts</b>\n"
-        f"💰 Saldo: {pts(wallet.balance)} → <b>{pts(wallet.balance - pkg.price)}</b> pts"
+        f"💎 Custo: <b>{pts(pkg.price)} moedas</b>\n"
+        f"💰 Saldo: {pts(wallet.balance)} → <b>{pts(wallet.balance - pkg.price)}</b> moedas"
     )
     if not pkg.available:
         why = f": {html.escape(pkg.block_note)}" if pkg.block_note else ""
@@ -1366,15 +1449,22 @@ async def redeem_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         text = f"✅ <b>Pacote resgatado!</b>\n{LINE}"
         if pkg:
-            text += f"\n{unit_icon(pkg.unit)} <b>{html.escape(pkg.offer)}</b> · -{pts(pkg.price)} pts"
+            text += f"\n{unit_icon(pkg.unit)} <b>{html.escape(pkg.offer)}</b> · -{pts(pkg.price)} moedas"
         if wallet:
-            text += f"\n💎 Novo saldo: <b>{pts(wallet.balance)} pts</b>"
+            text += f"\n💎 Novo saldo: <b>{pts(wallet.balance)} moedas</b>"
+            text += f"\n🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>"
         text += f"\n{LINE}\n<i>{html.escape(message or 'Em instantes ele estará disponível para você.')}</i>"
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🎁 Resgatar outro", callback_data="menu_redeem")],
             [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
         ])
         await show(update, context, text, kb)
+
+        # Log da atividade
+        log_activity(update.effective_user.id, "RESGATE",
+            f"Pacote: {pkg.offer if pkg else pkg_id}\nCusto: {pts(pkg.price) if pkg else '?'} moedas\n"
+            f"Saldo final: {pts(wallet.balance) if wallet else '?'} moedas\n"
+            f"Internet: {fmt_internet(wallet.internet_mb) if wallet else '?'}", True)
     except AuthError as e:
         await handle_error(update, context, e)
     except ApiError as e:
@@ -1405,9 +1495,9 @@ async def redeem_all_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE)
     total = sum(p.price for p in plan)
     text = f"📦 <b>Resgatar vários pacotes</b>\n{LINE}\n"
     for p in plan:
-        text += f"{unit_icon(p.unit)} {html.escape(p.offer)} — <b>{pts(p.price)} pts</b>\n"
-    text += (f"{LINE}\n💎 Custo total: <b>{pts(total)} pts</b>\n"
-             f"💰 Saldo: {pts(wallet.balance)} → <b>{pts(wallet.balance - total)}</b> pts\n"
+        text += f"{unit_icon(p.unit)} {html.escape(p.offer)} — <b>{pts(p.price)} moedas</b>\n"
+    text += (f"{LINE}\n💎 Custo total: <b>{pts(total)} moedas</b>\n"
+             f"💰 Saldo: {pts(wallet.balance)} → <b>{pts(wallet.balance - total)}</b> moedas\n"
              f"<i>Os resgates são feitos um por vez, com pequeno intervalo.</i>")
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Confirmar todos", callback_data="redeem_allok")],
@@ -1462,7 +1552,8 @@ async def redeem_all_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok_count = sum(1 for _, ok, _ in results if ok)
         text = f"📦 <b>Resgate em lote</b>\n{LINE}\n✅ Sucesso: {ok_count}/{len(plan)}\n"
         if wallet:
-            text += f"💎 Saldo final: <b>{pts(wallet.balance)} pts</b>\n"
+            text += f"💎 Saldo final: <b>{pts(wallet.balance)} moedas</b>\n"
+            text += f"🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>\n"
         text += f"{LINE}\n"
         for pkg, ok, msg in results:
             text += f"{'✅' if ok else '❌'} {html.escape(pkg.offer)} — {html.escape(msg[:80])}\n"
@@ -1473,6 +1564,12 @@ async def redeem_all_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
         ])
         await show(update, context, text, kb)
+
+        # Log da atividade
+        log_activity(update.effective_user.id, "RESGATE_LOTE",
+            f"Pacotes: {len(plan)}\nSucessos: {ok_count}\n"
+            f"Saldo final: {pts(wallet.balance) if wallet else '?'} moedas\n"
+            f"Internet: {fmt_internet(wallet.internet_mb) if wallet else '?'}", ok_count > 0)
     except AuthError as e:
         await handle_error(update, context, e)
     except ApiError as e:
@@ -1492,7 +1589,7 @@ def auto_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     ids = _auto_ids(context)
     cache = {int(p["id"]): p for p in context.user_data.get("pkg_cache", [])}
     text = (
-        f"🌙 <b>Resgate automático</b>\n{LINE}\n"
+        f"🌙 <b>Resgate automático (madrugada)</b>\n{LINE}\n"
         f"Status: <b>{'🟢 ativado' if on else '⚪ desativado'}</b>\n"
         f"Horário: <b>{AUTO_TIME_TXT}</b> (Brasília)\n"
         f"Pacotes escolhidos: <b>{len(ids)}</b>\n"
@@ -1500,7 +1597,7 @@ def auto_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     for i in ids:
         p = cache.get(i)
         if p:
-            text += f"• {html.escape(p['offer'])} — {pts(p['price'])} pts\n"
+            text += f"• {html.escape(p['offer'])} — {pts(p['price'])} moedas\n"
         else:
             text += f"• pacote #{i}\n"
     text += (f"{LINE}\n<i>Todo dia no horário acima, o bot tenta resgatar só os pacotes que você "
@@ -1560,7 +1657,7 @@ def auto_pick_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMark
 
 async def auto_pick_render(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (f"📦 <b>Pacotes do resgate automático</b>\n{LINE}\n"
-            f"Toque para marcar/desmarcar. Preço em pontos.")
+            f"Toque para marcar/desmarcar. Preço em moedas.")
     await show(update, context, text, auto_pick_keyboard(context))
 
 
@@ -1595,7 +1692,10 @@ async def auto_pkg_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await auto_pick_render(update, context)
 
 
-# ── Auto Vídeos ────────────────────────────────────────────────────────
+# ── Gerar Moedas (Auto Vídeos manual) ──────────────────────────────────
+VIDEO_JOBS: Dict[int, Dict[str, Any]] = {}  # user_id -> job info
+
+
 def video_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     on = bool(context.user_data.get("video_enabled"))
     watched_today = context.user_data.get("video_watched_today", 0)
@@ -1603,16 +1703,52 @@ def video_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     today = datetime.now(TZ).strftime("%Y-%m-%d")
     if last_date != today:
         watched_today = 0
+    limit = context.user_data.get("video_daily_limit", VIDEO_DAILY_LIMIT)
+
+    # Verifica se há job rodando
+    uid = context.user_data.get("_uid", update_effective_user_id(context))
+    job_running = uid in VIDEO_JOBS and VIDEO_JOBS[uid].get("running", False)
+
     text = (
-        f"🎬 <b>Auto Vídeos (madrugada)</b>\n{LINE}\n"
-        f"Status: <b>{'🟢 ativado' if on else '⚪ desativado'}</b>\n"
-        f"Horário: <b>{AUTO_VIDEO_TIME_TXT}</b> (Brasília)\n"
-        f"Limite diário: <b>{VIDEO_DAILY_LIMIT}</b> vídeos\n"
-        f"Assistidos hoje: <b>{watched_today}/{VIDEO_DAILY_LIMIT}</b>\n"
-        f"Intervalo: <b>{int(VIDEO_MIN_DELAY)}-{int(VIDEO_MAX_DELAY)}s</b> (aleatório)\n"
-        f"{LINE}\n<i>Todo dia na madrugada, o bot assiste vídeos premiados "
-        f"automáticamente com proteções anti-ban: delays aleatórios, "
-        f"limite diário, simulação humana. Você recebe resumo aqui.</i>"
+        f"🎬 <b>Gerar Moedas (Assistir Vídeos)</b>\n{LINE}\n"
+        f"Status: <b>{'🟢 rodando' if job_running else ('🟢 automático' if on else '⚪ parado')}</b>\n"
+        f"Horário automático: <b>{AUTO_VIDEO_TIME_TXT}</b> (Brasília)\n"
+        f"Limite diário: <b>{limit}</b> vídeos\n"
+        f"Assistidos hoje: <b>{watched_today}/{limit}</b>\n"
+        f"Intervalo entre vídeos: <b>{int(VIDEO_MIN_DELAY)}-{int(VIDEO_MAX_DELAY)}s</b>\n"
+    )
+    if job_running:
+        job = VIDEO_JOBS[uid]
+        done = job.get("done", 0)
+        total = job.get("total", limit)
+        elapsed = time.monotonic() - job.get("start_time", time.monotonic())
+        avg_time = elapsed / max(1, done) if done > 0 else 0
+        remaining = max(0, total - done)
+        eta = int(avg_time * remaining) if avg_time > 0 else 0
+
+        # Barra de progresso moderna
+        progress_bar = ""
+        width = 12
+        if total > 0:
+            filled = int((done / total) * width)
+            progress_bar = "█" * filled + "░" * (width - filled)
+            pct = int((done / total) * 100)
+        else:
+            progress_bar = "░" * width
+            pct = 0
+
+        text += (
+            f"\n{LINE}\n"
+            f"📊 Progresso: {progress_bar} {pct}%\n"
+            f"✅ Concluídos: <b>{done}/{total}</b>\n"
+            f"⏱ Tempo decorrido: <b>{format_duration(elapsed)}</b>\n"
+            f"⏳ Tempo estimado: <b>{format_duration(eta)}</b>\n"
+            f"🔄 Próximo em: <b>~{int(VIDEO_MIN_DELAY)}-{int(VIDEO_MAX_DELAY)}s</b>"
+        )
+    text += (
+        f"\n{LINE}\n<i>Assiste vídeos premiados em segundo plano para gerar moedas.\n"
+        f"Funciona a qualquer hora — não precisa ser de madrugada.\n"
+        f"Proteções anti-ban: delays aleatórios, limite diário, simulação humana.</i>"
     )
     if context.application.job_queue is None:
         text += ("\n\n⚠️ <i>Agendador indisponível. Instale: "
@@ -1620,13 +1756,37 @@ def video_text(context: ContextTypes.DEFAULT_TYPE) -> str:
     return text
 
 
+def update_effective_user_id(context: ContextTypes.DEFAULT_TYPE) -> int:
+    return context._user_id if hasattr(context, "_user_id") else 0
+
+
 def video_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
+    uid = update_effective_user_id(context)
+    job_running = uid in VIDEO_JOBS and VIDEO_JOBS[uid].get("running", False)
     on = bool(context.user_data.get("video_enabled"))
+
+    if job_running:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("⏹️ Parar agora", callback_data="video_stop")],
+            [InlineKeyboardButton("🔧 Configurar limite", callback_data="video_config")],
+            [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+        ])
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚪ Desativar" if on else "🟢 Ativar", callback_data="video_toggle")],
+        [InlineKeyboardButton("▶️ Iniciar agora" if not on else "⏸️ Pausar automático", callback_data="video_toggle")],
         [InlineKeyboardButton("🔧 Configurar limite", callback_data="video_config")],
         [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
     ])
+
+
+def format_duration(seconds: float) -> str:
+    """Formata duração em formato legível."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    elif seconds < 3600:
+        return f"{seconds//60}m {seconds%60}s"
+    else:
+        return f"{seconds//3600}h {(seconds%3600)//60}m"
 
 
 @cooldown
@@ -1636,6 +1796,7 @@ async def video_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await need_license(update, context)
     if not is_logged(context):
         return await need_login(update, context)
+    context.user_data["_uid"] = update.effective_user.id
     await show(update, context, video_text(context), video_keyboard(context))
 
 
@@ -1646,7 +1807,36 @@ async def video_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await need_license(update, context)
     if not is_logged(context):
         return await need_login(update, context)
-    context.user_data["video_enabled"] = not context.user_data.get("video_enabled")
+
+    uid = update.effective_user.id
+    job_running = uid in VIDEO_JOBS and VIDEO_JOBS[uid].get("running", False)
+
+    if job_running:
+        # Parar job atual
+        VIDEO_JOBS[uid]["running"] = False
+        await ack(update, "Parando... aguarde o vídeo atual terminar.")
+        await show(update, context, video_text(context), video_keyboard(context))
+    else:
+        # Iniciar job manual
+        context.user_data["video_enabled"] = not context.user_data.get("video_enabled")
+        if context.user_data["video_enabled"]:
+            # Inicia task em background
+            asyncio.create_task(run_video_job(context, update, manual=True))
+        await show(update, context, video_text(context), video_keyboard(context))
+
+
+@cooldown
+async def video_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    if not _licensed_guard(update):
+        return await need_license(update, context)
+    if not is_logged(context):
+        return await need_login(update, context)
+
+    uid = update.effective_user.id
+    if uid in VIDEO_JOBS:
+        VIDEO_JOBS[uid]["running"] = False
+        await ack(update, "Parando...")
     await show(update, context, video_text(context), video_keyboard(context))
 
 
@@ -1658,7 +1848,7 @@ async def video_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_logged(context):
         return await need_login(update, context)
     presets = [10, 20, 30, 50]
-    current = VIDEO_DAILY_LIMIT
+    current = context.user_data.get("video_daily_limit", VIDEO_DAILY_LIMIT)
     try:
         idx = presets.index(current)
         new_limit = presets[(idx + 1) % len(presets)]
@@ -1669,14 +1859,14 @@ async def video_config(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show(update, context, video_text(context), video_keyboard(context))
 
 
-def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wallet]]:
-    import random
+def _video_run(api: PrezaoAPI, limit: int) -> Tuple[List[Tuple[str, bool, str]], Optional[Wallet]]:
+    """Executa visualização de vídeos com proteções anti-ban."""
     wallet = api.get_wallet()
     report: List[Tuple[str, bool, str]] = []
-    limit = VIDEO_DAILY_LIMIT
     for i in range(limit):
         if i > 0:
             delay = random.uniform(VIDEO_MIN_DELAY, VIDEO_MAX_DELAY)
+            # Delay extra ocasional (simulação humana)
             if random.random() < 0.1:
                 delay += random.uniform(60, 180)
             time.sleep(delay)
@@ -1700,9 +1890,10 @@ def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wa
         if isinstance(result, dict):
             for k in ("points", "reward", "credits", "balance", "earned"):
                 if k in result and result[k]:
-                    reward = f" (+{result[k]} pts)"
+                    reward = f" (+{result[k]} moedas)"
                     break
         report.append((f"Vídeo #{i+1}{reward}", ok, message or title or "OK"))
+        # Pequena chance de parar cedo (simulação humana)
         if ok and random.random() < 0.02:
             break
     try:
@@ -1712,7 +1903,145 @@ def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wa
     return report, wallet
 
 
+async def run_video_job(context: ContextTypes.DEFAULT_TYPE, update: Update, manual: bool = False) -> None:
+    """Executa o job de vídeos em background com atualização de progresso."""
+    uid = update.effective_user.id
+    token = context.user_data.get("auth_token")
+    if not token:
+        return
+
+    if not license_is_active(uid):
+        return
+
+    limit = context.user_data.get("video_daily_limit", VIDEO_DAILY_LIMIT)
+    watched = context.user_data.get("video_watched_today", 0)
+    last_date = context.user_data.get("video_last_date", "")
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    if last_date != today:
+        watched = 0
+    remaining = max(0, limit - watched)
+    if remaining <= 0:
+        return
+
+    # Inicializa job
+    VIDEO_JOBS[uid] = {
+        "running": True,
+        "done": 0,
+        "total": remaining,
+        "start_time": time.monotonic(),
+        "manual": manual,
+    }
+
+    api = PrezaoAPI(token, on_token=lambda t, d=context.user_data: d.__setitem__("auth_token", t))
+
+    try:
+        # Atualiza mensagem inicial
+        await show(update, context, video_text(context), video_keyboard(context))
+
+        report: List[Tuple[str, bool, str]] = []
+        for i in range(remaining):
+            if not VIDEO_JOBS.get(uid, {}).get("running", False):
+                break
+
+            if i > 0:
+                delay = random.uniform(VIDEO_MIN_DELAY, VIDEO_MAX_DELAY)
+                if random.random() < 0.1:
+                    delay += random.uniform(60, 180)
+                # Atualiza progresso durante a espera
+                wait_start = time.monotonic()
+                while time.monotonic() - wait_start < delay:
+                    if not VIDEO_JOBS.get(uid, {}).get("running", False):
+                        break
+                    await asyncio.sleep(2)
+                    # Atualiza UI a cada 5s
+                    if int(time.monotonic() - wait_start) % 5 == 0:
+                        try:
+                            await show(update, context, video_text(context), video_keyboard(context))
+                        except Exception:
+                            pass
+
+            if not VIDEO_JOBS.get(uid, {}).get("running", False):
+                break
+
+            try:
+                result = await asyncio.to_thread(api.watch_video)
+            except RateLimited as e:
+                report.append((f"Vídeo #{i+1}", False, f"Rate limited: {e}"))
+                break
+            except AuthError:
+                context.user_data["video_enabled"] = False
+                report.append((f"Vídeo #{i+1}", False, "Sessão expirou"))
+                break
+            except ApiError as e:
+                report.append((f"Vídeo #{i+1}", False, str(e)))
+                continue
+            except Exception as e:
+                report.append((f"Vídeo #{i+1}", False, f"Erro: {e}"))
+                continue
+
+            title = str(result.get("title") or "").replace("\n", " ").strip()
+            message = str(result.get("message") or "").strip()
+            ok = not looks_like_failure(title, message)
+            reward = ""
+            if isinstance(result, dict):
+                for k in ("points", "reward", "credits", "balance", "earned"):
+                    if k in result and result[k]:
+                        reward = f" (+{result[k]} moedas)"
+                        break
+            report.append((f"Vídeo #{i+1}{reward}", ok, message or title or "OK"))
+
+            VIDEO_JOBS[uid]["done"] = i + 1
+
+            # Atualiza UI
+            try:
+                await show(update, context, video_text(context), video_keyboard(context))
+            except Exception:
+                pass
+
+            if ok and random.random() < 0.02:
+                break
+
+        # Finaliza
+        wallet = None
+        try:
+            wallet = await asyncio.to_thread(api.get_wallet)
+        except Exception:
+            pass
+
+        ok_count = sum(1 for _, o, _ in report if o)
+        watched_now = len(report)
+        context.user_data["video_watched_today"] = watched + watched_now
+        context.user_data["video_last_date"] = today
+
+        # Log da atividade
+        log_activity(uid, "GERAR_MOEDAS",
+            f"Vídeos assistidos: {watched_now}\nSucessos: {ok_count}\n"
+            f"Saldo final: {pts(wallet.balance) if wallet else '?'} moedas\n"
+            f"Internet: {fmt_internet(wallet.internet_mb) if wallet else '?'}", ok_count > 0)
+
+        msg = f"🎬 <b>Gerar Moedas — Concluído</b>\n{LINE}\n✅ {ok_count}/{watched_now} vídeos assistidos\n"
+        for desc, o, m in report:
+            msg += f"{'✅' if o else '❌'} {html.escape(desc)} — {html.escape(m[:60])}\n"
+        if wallet:
+            msg += f"{LINE}\n💎 Moedas: <b>{pts(wallet.balance)}</b>\n"
+            msg += f"🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>"
+        msg += f"\n{LINE}\n📊 Total hoje: {context.user_data['video_watched_today']}/{limit}"
+
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("▶️ Assistir mais", callback_data="video_toggle")],
+            [InlineKeyboardButton("🏠 Início", callback_data="menu_main")],
+        ])
+        await show(update, context, msg, kb)
+
+    except Exception as e:
+        logger.exception("Erro no job de vídeos")
+        await show(update, context, f"❌ Erro: {html.escape(str(e))}", video_keyboard(context))
+    finally:
+        VIDEO_JOBS.pop(uid, None)
+
+
 async def auto_video_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Job automático diário de vídeos (madrugada)."""
     import random
     app = context.application
     today = datetime.now(TZ).strftime("%Y-%m-%d")
@@ -1732,7 +2061,7 @@ async def auto_video_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         api = PrezaoAPI(token, on_token=lambda t, d=data: d.__setitem__("auth_token", t))
         try:
-            report, wallet = await asyncio.to_thread(_video_run, api)
+            report, wallet = await asyncio.to_thread(_video_run, api, remaining)
         except AuthError:
             data["video_enabled"] = False
             msg = "🎬 Auto Vídeos desativado: sessão expirou. Entre de novo e reative."
@@ -1743,11 +2072,19 @@ async def auto_video_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             ok_count = sum(1 for _, o, _ in report if o)
             watched_now = len(report)
             data["video_watched_today"] = watched + watched_now
+
+            # Log
+            log_activity(uid, "AUTO_VIDEO",
+                f"Vídeos assistidos: {watched_now}\nSucessos: {ok_count}\n"
+                f"Saldo final: {pts(wallet.balance) if wallet else '?'} moedas\n"
+                f"Internet: {fmt_internet(wallet.internet_mb) if wallet else '?'}", ok_count > 0)
+
             msg = f"🎬 <b>Auto Vídeos (madrugada)</b>\n{LINE}\n✅ {ok_count}/{watched_now} vídeos assistidos\n"
             for desc, o, m in report:
                 msg += f"{'✅' if o else '❌'} {html.escape(desc)} — {html.escape(m[:60])}\n"
             if wallet:
-                msg += f"{LINE}\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+                msg += f"{LINE}\n💎 Moedas: <b>{pts(wallet.balance)}</b>"
+                msg += f"\n🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>"
             msg += f"\n{LINE}\n📊 Total hoje: {data['video_watched_today']}/{limit}"
         try:
             await app.bot.send_message(uid, msg, parse_mode=HTML)
@@ -1819,11 +2156,19 @@ async def auto_redeem_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             msg = f"🌙 Resgate automático não executou: {html.escape(str(e))}"
         else:
             ok = sum(1 for _, o, _ in report if o)
+
+            # Log
+            log_activity(uid, "AUTO_RESGATE",
+                f"Pacotes tentados: {len(ids)}\nSucessos: {ok}\n"
+                f"Saldo final: {pts(wallet.balance) if wallet else '?'} moedas\n"
+                f"Internet: {fmt_internet(wallet.internet_mb) if wallet else '?'}", ok > 0)
+
             msg = f"🌙 <b>Resgate automático</b>\n{LINE}\n✅ {ok}/{len(report)} resgatados\n"
             for offer, o, m in report:
                 msg += f"{'✅' if o else '❌'} {html.escape(offer)} — {html.escape(m[:80])}\n"
             if wallet:
-                msg += f"{LINE}\n💎 Saldo: <b>{pts(wallet.balance)} pts</b>"
+                msg += f"{LINE}\n💎 Moedas: <b>{pts(wallet.balance)}</b>"
+                msg += f"\n🌐 Internet: <b>{fmt_internet(wallet.internet_mb)}</b>"
         try:
             await app.bot.send_message(uid, msg, parse_mode=HTML)
         except Exception as e:
@@ -1844,28 +2189,28 @@ PANEL_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Painel — {app}</title>
 <style>
-  *{{box-sizing:border-box;margin:0;padding:0}}
-  body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f1117;color:#e6e8ef;padding:24px}}
-  h1{{font-size:22px;margin-bottom:6px}}
-  .sub{{color:#8b90a3;font-size:13px;margin-bottom:24px}}
-  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:24px}}
-  .card{{background:#171a23;border:1px solid #242838;border-radius:12px;padding:16px}}
-  .card .n{{font-size:26px;font-weight:700}}
-  .card .l{{font-size:12px;color:#8b90a3;text-transform:uppercase;letter-spacing:.5px}}
-  .ok{{color:#4ade80}} .no{{color:#f87171}} .wa{{color:#fbbf24}}
-  table{{width:100%;border-collapse:collapse;background:#171a23;border-radius:12px;overflow:hidden;font-size:14px}}
-  th,td{{padding:12px;text-align:left;border-bottom:1px solid #242838}}
-  th{{background:#1e2230;font-size:12px;text-transform:uppercase;color:#8b90a3;letter-spacing:.5px}}
-  tr:hover td{{background:#1b1f2b}}
-  .badge{{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}}
-  .b-ok{{background:#14532d;color:#4ade80}} .b-no{{background:#7f1d1d;color:#f87171}}
-  .b-wa{{background:#78350f;color:#fbbf24}}
-  form{{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}}
-  input{{flex:1;min-width:200px;padding:10px 14px;border-radius:10px;border:1px solid #242838;background:#171a23;color:#e6e8ef}}
-  button{{padding:10px 18px;border-radius:10px;border:0;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}
-  button.danger{{background:#dc2626}}
-  a{{color:#60a5fa}}
-  .empty{{text-align:center;padding:40px;color:#8b90a3}}
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f1117;color:#e6e8ef;padding:24px}
+  h1{font-size:22px;margin-bottom:6px}
+  .sub{color:#8b90a3;font-size:13px;margin-bottom:24px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:24px}
+  .card{background:#171a23;border:1px solid #242838;border-radius:12px;padding:16px}
+  .card .n{font-size:26px;font-weight:700}
+  .card .l{font-size:12px;color:#8b90a3;text-transform:uppercase;letter-spacing:.5px}
+  .ok{color:#4ade80} .no{color:#f87171} .wa{color:#fbbf24}
+  table{width:100%;border-collapse:collapse;background:#171a23;border-radius:12px;overflow:hidden;font-size:14px}
+  th,td{padding:12px;text-align:left;border-bottom:1px solid #242838}
+  th{background:#1e2230;font-size:12px;text-transform:uppercase;color:#8b90a3;letter-spacing:.5px}
+  tr:hover td{background:#1b1f2b}
+  .badge{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
+  .b-ok{background:#14532d;color:#4ade80} .b-no{background:#7f1d1d;color:#f87171}
+  .b-wa{background:#78350f;color:#fbbf24}
+  form{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+  input{flex:1;min-width:200px;padding:10px 14px;border-radius:10px;border:1px solid #242838;background:#171a23;color:#e6e8ef}
+  button{padding:10px 18px;border-radius:10px;border:0;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}
+  button.danger{background:#dc2626}
+  a{color:#60a5fa}
+  .empty{text-align:center;padding:40px;color:#8b90a3}
 </style>
 </head>
 <body>
@@ -2103,6 +2448,7 @@ def main():
     app.add_handler(CallbackQueryHandler(auto_pkg_toggle, pattern=r"^autopkg_\d+$"))
     app.add_handler(CallbackQueryHandler(video_menu, pattern="^video_menu$"))
     app.add_handler(CallbackQueryHandler(video_toggle, pattern="^video_toggle$"))
+    app.add_handler(CallbackQueryHandler(video_stop, pattern="^video_stop$"))
     app.add_handler(CallbackQueryHandler(video_config, pattern="^video_config$"))
     app.add_error_handler(on_error)
 
@@ -2110,6 +2456,7 @@ def main():
         app.job_queue.run_daily(auto_redeem_job, time=AUTO_TIME, name="auto_redeem")
         app.job_queue.run_daily(auto_video_job, time=AUTO_VIDEO_TIME, name="auto_video")
         logger.info("Resgate automático agendado para %s (Brasília).", AUTO_TIME_TXT)
+        logger.info("Auto vídeos agendado para %s (Brasília).", AUTO_VIDEO_TIME_TXT)
     else:
         logger.warning('JobQueue indisponível. Para o resgate automático: '
                        'pip install "python-telegram-bot[job-queue]"')
