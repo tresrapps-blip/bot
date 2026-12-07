@@ -1,4 +1,5 @@
-python-telegram-bot[job-queue]
-requests
-python-dotenv
-flask
+python-telegram-bot[job-queue,rate-limiter]>=21.0
+python-dotenv>=1.0
+requests>=2.31
+flask>=3.0
+mercadopago>=2.2
