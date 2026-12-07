@@ -32,13 +32,12 @@ TERMOS DE SERVIÇO DE TERCEIROS É EXPRESSAMENTE PROIBIDO E DE RESPONSABILIDADE
 EXCLUSIVA DO USUÁRIO.
 
 ═══════════════════════════════════════════════════════════════════════════════
-Sistema de licenciamento por pagamento (Pix via Mercado Pago)
+Sistema de licenciamento:
+- Teste grátis de 3 dias automático no primeiro /start
+- Licença paga de 30 dias por R$ 7,99 via Pix (Mercado Pago)
+- Painel HTML em /?token=PANEL_TOKEN para monitorar usuários e liberar/revogar
+- Webhook em /webhook/mercadopago para confirmar pagamentos
 ═══════════════════════════════════════════════════════════════════════════════
-- Usuário novo cai na tela de licença.
-- Botão "💳 Pagar com Pix" gera cobrança no Mercado Pago.
-- Webhook do Mercado Pago confirma o pagamento e libera o acesso por
-  LICENSE_DAYS dias.
-- Painel HTML em / (protegido por PANEL_TOKEN) mostra usuários e licenças.
 
 Fluxo da API Prezao (inalterado):
   1) POST /{uuid}/pnde   {"msisdn": "85991234567"}      -> envia o SMS com o PIN
@@ -152,7 +151,6 @@ if not X_API_TOKEN and sys.stdin and sys.stdin.isatty():
 PERSISTENCE_FILE = os.getenv("PERSISTENCE_FILE", str(BASE_DIR / "bot_data.pkl"))
 TIMEOUT = 30
 
-# Limites de uso (inalterados)
 MIN_INTERVAL = float(os.getenv("MIN_INTERVAL", "0.25"))
 USER_COOLDOWN = float(os.getenv("USER_COOLDOWN", "0.5"))
 REDEEM_DELAY = float(os.getenv("REDEEM_DELAY", "1.0"))
@@ -182,12 +180,12 @@ VIDEO_MAX_DELAY = float(os.getenv("VIDEO_MAX_DELAY", "120"))
 
 # ── Licenciamento ──────────────────────────────────────────────────────
 MP_TOKEN = (os.getenv("MERCADO_PAGO_ACCESS_TOKEN") or "").strip()
-LICENSE_PRICE = float(os.getenv("LICENSE_PRICE_BRL", "9.90"))
+LICENSE_PRICE = float(os.getenv("LICENSE_PRICE_BRL", "7.99"))
 LICENSE_DAYS = int(os.getenv("LICENSE_DAYS", "30"))
+TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3"))
 ADMIN_TOKEN = (os.getenv("ADMIN_TOKEN") or "admin").strip()
 PANEL_TOKEN = (os.getenv("PANEL_TOKEN") or "painel").strip()
 
-# Mercado Pago SDK (inicializado se token existir)
 MP_SDK = None
 if mercadopago and MP_TOKEN:
     try:
@@ -233,6 +231,27 @@ def license_is_active(user_id: int) -> bool:
         return False
 
 
+def license_ensure_trial(user_id: int) -> None:
+    """Cria automaticamente X dias de teste grátis na primeira vez que o usuário aparece."""
+    with _license_lock:
+        data = _load_licenses()
+        uid = str(user_id)
+        if uid in data:
+            return
+        now = datetime.now(timezone.utc)
+        exp = now + timedelta(days=TRIAL_DAYS)
+        data[uid] = {
+            "user_id": user_id,
+            "expires_at": exp.isoformat(),
+            "granted_at": now.isoformat(),
+            "days": TRIAL_DAYS,
+            "type": "trial",
+            "payment_ref": "",
+        }
+        _save_licenses(data)
+        logging.getLogger("bot").info("Trial de %sd concedido ao usuário %s", TRIAL_DAYS, user_id)
+
+
 def license_grant(user_id: int, days: int = LICENSE_DAYS, ref: str = "") -> None:
     with _license_lock:
         data = _load_licenses()
@@ -252,6 +271,7 @@ def license_grant(user_id: int, days: int = LICENSE_DAYS, ref: str = "") -> None
             "expires_at": new_exp.isoformat(),
             "granted_at": datetime.now(timezone.utc).isoformat(),
             "days": days,
+            "type": "paid",
             "payment_ref": ref,
         }
         _save_licenses(data)
@@ -262,6 +282,10 @@ def license_revoke(user_id: int) -> None:
         data = _load_licenses()
         data.pop(str(user_id), None)
         _save_licenses(data)
+
+
+def license_kind(user_id: int) -> str:
+    return str(license_get(user_id).get("type") or "")
 
 
 HEADERS = {
@@ -293,15 +317,15 @@ logger = logging.getLogger("bot")
 
 # ── Exceções ────────────────────────────────────────────────────────────
 class ApiError(Exception):
-    """Erro de API com mensagem amigável."""
+    pass
 
 
 class AuthError(ApiError):
-    """Token ausente, inválido ou expirado."""
+    pass
 
 
 class RateLimited(ApiError):
-    """A API pediu para reduzir o ritmo (HTTP 429) ou estamos em pausa."""
+    pass
 
 
 # ── Controle de ritmo (global) ──────────────────────────────────────────
@@ -616,21 +640,28 @@ def fmt_date(iso: str) -> str:
 def license_text(user_id: int) -> str:
     lic = license_get(user_id)
     exp = lic.get("expires_at")
+    kind = lic.get("type") or ""
     if exp:
         try:
             dt = datetime.fromisoformat(exp)
             local = dt.astimezone(TZ)
             remaining = (dt - datetime.now(timezone.utc)).days
-            return (
-                f"✅ <b>Licença ativa</b>\n{LINE}\n"
-                f"📅 Válida até: <b>{local.strftime('%d/%m/%Y %H:%M')}</b>\n"
-                f"⏳ Dias restantes: <b>{max(0, remaining)}</b>"
-            )
+            if dt > datetime.now(timezone.utc):
+                label = "🎁 <b>Teste grátis</b>" if kind == "trial" else "✅ <b>Licença ativa</b>"
+                extra = (
+                    "\n\n<i>Seu teste termina em breve. Pague para não perder o acesso.</i>"
+                    if kind == "trial" else ""
+                )
+                return (
+                    f"{label}\n{LINE}\n"
+                    f"📅 Válida até: <b>{local.strftime('%d/%m/%Y %H:%M')}</b>\n"
+                    f"⏳ Dias restantes: <b>{max(0, remaining)}</b>{extra}"
+                )
         except Exception:
             pass
     return (
         f"🔒 <b>Acesso bloqueado</b>\n{LINE}\n"
-        f"Este bot é pago. Ative sua licença para usar todas as funções.\n\n"
+        f"Este bot é pago. Ative sua licença para continuar usando.\n\n"
         f"💳 Valor: <b>R$ {LICENSE_PRICE:.2f}</b>\n"
         f"📆 Duração: <b>{LICENSE_DAYS} dias</b>"
     )
@@ -845,6 +876,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_delete(update.message)
     context.user_data.pop("panel", None)
     uid = update.effective_user.id
+    license_ensure_trial(uid)
     if not license_is_active(uid):
         await show(update, context, license_text(uid), license_keyboard())
         return ConversationHandler.END
@@ -956,7 +988,6 @@ async def license_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show(update, context, "❌ Mercado Pago não configurado.", license_keyboard())
         return
     try:
-        # Consulta pagamentos com external_reference = uid
         result = MP_SDK.payment().search({"external_reference": str(uid)})
         results = (result.get("response") or {}).get("results") or []
         paid = [p for p in results if p.get("status") == "approved"]
@@ -979,7 +1010,6 @@ async def license_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── Webhook Mercado Pago ───────────────────────────────────────────────
 def _mp_process_payment(payment_id: str) -> None:
-    """Consulta o pagamento e libera licença se aprovado."""
     if not MP_SDK:
         return
     try:
@@ -1148,7 +1178,7 @@ async def login_token(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
-# ── Carteira / Resgate (LÓGICA ORIGINAL INTACTA) ───────────────────────
+# ── Carteira / Resgate ─────────────────────────────────────────────────
 def sorted_groups(packages: List[Package]) -> List[Tuple[str, List[Package]]]:
     groups: Dict[str, List[Package]] = {}
     for p in sorted(packages, key=lambda x: (x.price, x.id)):
@@ -1829,6 +1859,7 @@ PANEL_HTML = """<!DOCTYPE html>
   tr:hover td{{background:#1b1f2b}}
   .badge{{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}}
   .b-ok{{background:#14532d;color:#4ade80}} .b-no{{background:#7f1d1d;color:#f87171}}
+  .b-wa{{background:#78350f;color:#fbbf24}}
   form{{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}}
   input{{flex:1;min-width:200px;padding:10px 14px;border-radius:10px;border:1px solid #242838;background:#171a23;color:#e6e8ef}}
   button{{padding:10px 18px;border-radius:10px;border:0;background:#2563eb;color:#fff;font-weight:600;cursor:pointer}}
@@ -1839,13 +1870,14 @@ PANEL_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <h1>⚙️ {app} — Painel</h1>
-<div class="sub">Monitoramento de licenças e usuários · {now}</div>
+<div class="sub">Monitoramento de licenças · {now}</div>
 
 <div class="grid">
   <div class="card"><div class="n">{total}</div><div class="l">Usuários cadastrados</div></div>
-  <div class="card"><div class="n ok">{active}</div><div class="l">Licenças ativas</div></div>
+  <div class="card"><div class="n ok">{active}</div><div class="l">Ativas (pago + teste)</div></div>
   <div class="card"><div class="n no">{expired}</div><div class="l">Expiradas</div></div>
   <div class="card"><div class="n wa">{price}</div><div class="l">Preço ({days}d)</div></div>
+  <div class="card"><div class="n wa">{trial_days}</div><div class="l">Dias de teste grátis</div></div>
 </div>
 
 <h2 style="font-size:16px;margin-bottom:12px">➕ Liberar / Renovar licença manualmente</h2>
@@ -1896,9 +1928,13 @@ def _panel():
         except Exception:
             exp = None
         is_ok = exp and exp > now
+        kind = lic.get("type") or ""
         if is_ok:
             active += 1
-            badge = '<span class="badge b-ok">ATIVA</span>'
+            if kind == "trial":
+                badge = '<span class="badge b-wa">TESTE</span>'
+            else:
+                badge = '<span class="badge b-ok">ATIVA</span>'
         else:
             expired += 1
             badge = '<span class="badge b-no">EXPIRADA</span>'
@@ -1920,6 +1956,7 @@ def _panel():
             app=APP_NAME, now=now.astimezone(TZ).strftime("%d/%m/%Y %H:%M:%S"),
             total=total, active=active, expired=expired,
             price=f"R$ {LICENSE_PRICE:.2f}", days=LICENSE_DAYS,
+            trial_days=TRIAL_DAYS,
             token=PANEL_TOKEN, rows="\n".join(rows),
         ),
         mimetype="text/html",
@@ -1957,7 +1994,6 @@ def _panel_revoke():
 
 @web_app.route("/webhook/mercadopago", methods=["POST"])
 def _mp_webhook():
-    """Recebe notificações do Mercado Pago."""
     try:
         payload = request.get_json(silent=True) or {}
         topic = payload.get("type") or payload.get("topic") or ""
@@ -1977,8 +2013,9 @@ def _run_web() -> None:
 
 # ── Bot Telegram: comandos admin ───────────────────────────────────────
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/admin <user_id> <dias> — libera licença manualmente (só ADMIN_TOKEN no chat privado)."""
-    if update.effective_user.id != int(os.getenv("ADMIN_USER_ID", "0") or 0):
+    """Uso: /admin <user_id> <dias>"""
+    admin_uid = int(os.getenv("ADMIN_USER_ID", "0") or 0)
+    if admin_uid == 0 or update.effective_user.id != admin_uid:
         return
     args = context.args or []
     if len(args) < 2:
@@ -1995,9 +2032,6 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_painel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/painel — envia link do painel."""
-    if not ADMIN_TOKEN:
-        return
     url_base = os.getenv("PANEL_URL", "http://localhost:8080")
     await update.message.reply_text(
         f"📊 Painel: {url_base}/?token={PANEL_TOKEN}\n"
@@ -2080,7 +2114,6 @@ def main():
         logger.warning('JobQueue indisponível. Para o resgate automático: '
                        'pip install "python-telegram-bot[job-queue]"')
 
-    # Servidor web: painel + webhook + health
     threading.Thread(target=_run_web, daemon=True).start()
     logger.info("Painel web iniciado na porta %s.", os.environ.get("PORT", "8080"))
 
