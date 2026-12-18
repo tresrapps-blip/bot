@@ -822,18 +822,35 @@ class PrezaoAPI:
             logger.warning("Adserver tracker %s failed: %s", event_type, e)
             return False
 
+    def fire_adserver_tracker_reward(self, campaign_id: str, vast_uuid: str, req_id: str = None) -> bool:
+        """Fire reward tracking event to adserver (e=reward per HAR capture)."""
+        return self.fire_adserver_tracker(campaign_id, "reward", vast_uuid, req_id)
+
     def claim_video_reward(self, campaign_id: str, vast_uuid: str) -> Dict[str, Any]:
         """Check reward credit after video completion via notification/credit endpoint."""
         try:
             # Reward is automatically credited after VAST complete event.
-            # Check /notification/credit endpoint to see if credit was received.
+            # Check /{user_uuid}/notification/credit endpoint (per HAR capture)
+            # Get user UUID from wallet
+            wallet = self.get_wallet()
+            user_uuid = wallet.user_id
+            if not user_uuid:
+                logger.warning("User UUID not available from wallet, cannot check credit")
+                return {"error": "user_uuid_unavailable"}
+
             # Use shorter timeout (5s) to avoid hanging - reward is already credited.
             import requests
             _throttle(self.token or "anon")
-            r = self.session.request(
-                "GET", f"{API_BASE}{self._get_base_path()}/notification/credit",
-                headers={"X-AUTHORIZATION": self.token} if self.token else None,
-                timeout=5  # Short timeout - just a check, reward already credited
+            r = requests.get(
+                f"{API_BASE}/{user_uuid}/notification/credit",
+                headers={
+                    "x-authorization": self.token or "",
+                    "Accept": "application/json",
+                    "Origin": "https://prezaofree.com.br",
+                    "Referer": "https://prezaofree.com.br/",
+                    "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                },
+                timeout=5
             )
             data = _json(r)
             # API may return list or dict - normalize to dict
@@ -942,12 +959,13 @@ class PrezaoAPI:
                 self.fire_vast_event(vast_uuid, event, req_id, s, vast_base_url)
             s += 1
 
-            # Fire adserver tracker for additional events using correct event types from HAR
-            # First event: impression, Last event: all-ads-completed_nffb
-            if i == 0:  # First event - impression
-                self.fire_adserver_tracker(campaign_id, "impression", vast_uuid, req_id)
-            elif base_event == "complete":  # Last event - all-ads-completed_nffb
-                self.fire_adserver_tracker(campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
+            # Fire adserver tracker for ALL events using correct event types from HAR capture
+            # HAR shows: impression, start, firstQuartile, midpoint, thirdQuartile, complete, reward
+            self.fire_adserver_tracker(campaign_id, base_event, vast_uuid, req_id)
+
+            # After the complete event, also fire reward event
+            if base_event == "complete":
+                self.fire_adserver_tracker_reward(campaign_id, vast_uuid, req_id)
 
             # Realistic delay between events (simulate video playback)
             # Add small random variance to avoid pattern detection
@@ -2515,17 +2533,27 @@ async def coin_watch_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(api.fire_vast_event, vast_uuid, event, req_id, s, vast_url)
         s += 1
 
-        # Fire adserver tracker with correct event types from HAR capture
-        # First event: impression, Last event: all-ads-completed_nffb
+        # Fire adserver tracker with ALL event types from HAR capture
+        # Events: impression, start, firstQuartile, midpoint, thirdQuartile, complete, reward
+        adserver_event_map = {
+            "start": "start",
+            "firstQuartile": "firstQuartile",
+            "midpoint": "midpoint",
+            "thirdQuartile": "thirdQuartile",
+            "complete": "complete",
+        }
         if i == 0:  # First event - impression
             await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "impression", vast_uuid, req_id)
-        elif base_event == "complete":  # Last event - all-ads-completed_nffb
-            await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
+        elif base_event in adserver_event_map:
+            await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, adserver_event_map[base_event], vast_uuid, req_id)
 
         # Realistic delay (simulate video playing)
         if base_event != "complete":
             delay = random.uniform(2, 5)
             await asyncio.sleep(delay)
+
+    # Fire reward event (from HAR capture)
+    await asyncio.to_thread(api.fire_adserver_tracker_reward, campaign_id, vast_uuid, req_id)
 
     # Claim reward
     await show(
@@ -2715,16 +2743,25 @@ async def coin_watch_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, c
                 await asyncio.to_thread(api.fire_vast_event, vast_uuid, event, req_id, s, vast_url)
                 s += 1
 
-                # Fire adserver tracker with correct event types from HAR capture
-                # First event: impression, Last event: all-ads-completed_nffb
+                # Fire adserver tracker with ALL event types from HAR capture
+                adserver_event_map = {
+                    "start": "start",
+                    "firstQuartile": "firstQuartile",
+                    "midpoint": "midpoint",
+                    "thirdQuartile": "thirdQuartile",
+                    "complete": "complete",
+                }
                 if i == 0:  # First event - impression
                     await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "impression", vast_uuid, req_id)
-                elif base_event == "complete":  # Last event - all-ads-completed_nffb
-                    await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
+                elif base_event in adserver_event_map:
+                    await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, adserver_event_map[base_event], vast_uuid, req_id)
 
                 if base_event != "complete":
                     delay = random.uniform(2, 5)
                     await asyncio.sleep(delay)
+
+            # Fire reward event (from HAR capture)
+            await asyncio.to_thread(api.fire_adserver_tracker_reward, campaign_id, vast_uuid, req_id)
 
             # Claim reward
             claim_result = await asyncio.to_thread(api.claim_video_reward, campaign_id, vast_uuid)
