@@ -60,6 +60,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -144,7 +145,8 @@ X_API_TOKEN = (os.getenv("X_API_TOKEN") or "").strip()
 # Operator detection flag - when operator detects bot, set this to show alert
 OPERATOR_DETECTED = os.getenv("OPERATOR_DETECTED", "false").lower() == "true"
 
-PERSISTENCE_FILE = os.getenv("PERSISTENCE_FILE", str(BASE_DIR / "bot_data.pkl"))
+# Always use absolute path for persistence to avoid CWD issues
+PERSISTENCE_FILE = str(BASE_DIR / os.getenv("PERSISTENCE_FILE", "bot_data.pkl"))
 TIMEOUT = 30
 
 MIN_INTERVAL = float(os.getenv("MIN_INTERVAL", "0.25"))
@@ -182,14 +184,14 @@ TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3"))
 ADMIN_TOKEN = (os.getenv("ADMIN_TOKEN") or "admin").strip()
 PANEL_TOKEN = (os.getenv("PANEL_TOKEN") or "painel").strip()
 
-# Mercado Pago Client (SDK v3.x uses Client class)
+# Mercado Pago Client (SDK v3.x uses SDK class)
 MP_CLIENT = None
 if mercadopago and MP_TOKEN:
     try:
-        MP_CLIENT = mercadopago.Client(MP_TOKEN)
-        logger.info("Mercado Pago Client v3.x inicializado")
+        MP_CLIENT = mercadopago.SDK(MP_TOKEN)
+        logging.getLogger("bot").info("Mercado Pago SDK v3.x inicializado")
     except Exception as e:
-        logging.getLogger("bot").warning("Falha ao iniciar Mercado Pago Client: %s", e)
+        logging.getLogger("bot").warning("Falha ao iniciar Mercado Pago SDK: %s", e)
 
 LICENSE_FILE = BASE_DIR / "licenses.json"
 _license_lock = threading.Lock()
@@ -614,6 +616,18 @@ class PrezaoAPI:
             logger.warning("Resposta sem pacotes: %s", json.dumps(data, ensure_ascii=False)[:300])
         return summary, packages
 
+    def get_internet_balance(self) -> Dict[str, Any]:
+        """Get internet/data balance from ctnt endpoint."""
+        try:
+            data = _json(self._request("GET", f"{self._get_base_path()}/ctnt"))
+            if isinstance(data, dict):
+                # Extract internet packages info
+                return data
+            return {}
+        except Exception as e:
+            logger.warning("ctnt endpoint failed: %s", e)
+            return {}
+
     def redeem_package(self, package_id: int) -> Dict[str, Any]:
         r = self._request("POST", f"{self._get_base_path()}/wtdr",
                           json={"packageId": package_id, "destinationMsisdn": None})
@@ -624,19 +638,24 @@ class PrezaoAPI:
     # ── Video Ad Flow (VAST / Google Ad Manager) ─────────────────────────
     def get_video_campaign(self) -> Optional[Dict[str, Any]]:
         """Request campaign from adserver. Returns campaign dict with VAST URL."""
+        # Get userId from wallet (needed for campaign request)
+        wallet = self.get_wallet()
+        user_id = wallet.user_id
+        if not user_id:
+            logger.warning("Wallet userId not available, cannot request video campaign")
+            return None
+
         # Use USER UUID in URL, pass zone in body (per HAR capture)
         for zone_uuid in ZONE_UUIDS:
             try:
-                r = self._request("POST", f"/adserver/campaign/v3/{self.user_uuid or UUID}", json={
-                    "app_version": APP_VERSION,
-                    "device": {
-                        "os": "iOS",
-                        "model": "iPad",
-                        "platform": "mobile"
-                    },
-                    "zone_uuid": zone_uuid,
+                r = self._request("POST", f"/adserver/campaign/v3/{zone_uuid}?size=100", json={
+                    "userId": user_id,
                     "context": {
-                        "campaignuol": zone_uuid
+                        "deviceId": "unknown",
+                        "sdkVersion": "3.7.13",
+                        "os": "WEB",
+                        "eventDate": str(int(time.time() * 1000)),
+                        "campaignuol": "1,4"
                     }
                 })
             except ApiError as e:
@@ -711,11 +730,14 @@ class PrezaoAPI:
     def fire_vast_event(self, vast_uuid: str, event_type: str, req_id: str, s: int, vast_base_url: Optional[str] = None) -> bool:
         """Fire VAST tracking event to content server."""
         try:
-            # Use content server directly, not API base
+            # Use content server directly, not API base (clarosgvas per HAR capture)
             if vast_base_url:
                 base = vast_base_url.rsplit('/vast/', 1)[0]
+                # Ensure it's the clarosgvas domain
+                if "mobicare.com.br" in base and "clarosgvas" not in base:
+                    base = base.replace("content.mobicare.com.br", "content.clarosgvas.mobicare.com.br")
             else:
-                base = "https://content.mobicare.com.br"
+                base = "https://content.clarosgvas.mobicare.com.br"
             url = f"{base}/vast/{vast_uuid}/event"
             import requests
             r = requests.get(url, params={
@@ -753,31 +775,76 @@ class PrezaoAPI:
             pass
         return "_nffb"
 
-    def fire_adserver_tracker(self, campaign_id: str, event_type: str, vast_uuid: str) -> bool:
-        """Fire additional tracking to adserver."""
+    def fire_adserver_tracker(self, campaign_id: str, event_type: str, vast_uuid: str, req_id: str = None) -> bool:
+        """Fire additional tracking to adserver using query parameters (matches HAR exactly)."""
         try:
-            r = self._request("POST", "/adserver/tracker", json={
-                "campaign_id": campaign_id,
-                "event_type": event_type,
-                "vast_uuid": vast_uuid,
-                "timestamp": int(time.time() * 1000),
-            })
+            # Build query params like the real API: e, c, u, requestId, m
+            # Get userId from wallet if available
+            user_id = None
+            try:
+                wallet = self.get_wallet()
+                user_id = wallet.user_id
+            except:
+                pass
+
+            params = {
+                "e": event_type,
+                "c": campaign_id,
+            }
+            if user_id:
+                params["u"] = user_id
+            if req_id:
+                params["requestId"] = req_id
+            # m is a random UUID for the tracker call (matches HAR)
+            import uuid
+            params["m"] = str(uuid.uuid4())
+
+            # Use direct requests.post with exact headers from HAR
+            headers = {
+                "x-authorization": self.token or "",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Content-Length": "0",
+                "Origin": "https://prezaofree.com.br",
+                "Referer": "https://prezaofree.com.br/",
+                "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            }
+            _throttle(self.token or "anon")
+            r = requests.post(
+                f"{API_BASE}/adserver/tracker",
+                params=params,
+                headers=headers,
+                timeout=TIMEOUT
+            )
+            logger.info("Adserver tracker %s -> HTTP %s", event_type, r.status_code)
             return r.ok
         except Exception as e:
             logger.warning("Adserver tracker %s failed: %s", event_type, e)
             return False
 
     def claim_video_reward(self, campaign_id: str, vast_uuid: str) -> Dict[str, Any]:
-        """Claim reward after video completion."""
+        """Check reward credit after video completion via notification/credit endpoint."""
         try:
-            r = self._request("POST", "/adserver/claim", json={
-                "campaign_id": campaign_id,
-                "vast_uuid": vast_uuid,
-                "completed": True,
-            })
-            return _json(r)
-        except ApiError as e:
-            logger.warning("Claim reward failed: %s", e)
+            # Reward is automatically credited after VAST complete event.
+            # Check /notification/credit endpoint to see if credit was received.
+            # Use shorter timeout (5s) to avoid hanging - reward is already credited.
+            import requests
+            _throttle(self.token or "anon")
+            r = self.session.request(
+                "GET", f"{API_BASE}{self._get_base_path()}/notification/credit",
+                headers={"X-AUTHORIZATION": self.token} if self.token else None,
+                timeout=5  # Short timeout - just a check, reward already credited
+            )
+            data = _json(r)
+            # API may return list or dict - normalize to dict
+            if isinstance(data, list):
+                return {"credits": data} if data else {}
+            return data if isinstance(data, dict) else {}
+        except requests.RequestException as e:
+            logger.warning("Check credit request failed: %s", e)
+            return {"error": "timeout"}
+        except Exception as e:
+            logger.warning("Check credit failed: %s", e)
             return {"error": str(e)}
 
     def watch_video(self) -> Dict[str, Any]:
@@ -813,6 +880,23 @@ class PrezaoAPI:
             return {"error": "UUID VAST inválido na URL"}
         vast_uuid = vast_uuid_match.group(1)
 
+        # Extract reqId and t from VAST URL query params (per HAR capture)
+        req_id = None
+        vast_t = None
+        try:
+            parsed = urllib.parse.urlparse(vast_url)
+            params = urllib.parse.parse_qs(parsed.query)
+            if "reqId" in params:
+                req_id = params["reqId"][0]
+            if "t" in params:
+                vast_t = params["t"][0]
+        except Exception:
+            pass
+
+        # Fallback: generate reqId if not in URL
+        if not req_id:
+            req_id = f"req_{int(time.time() * 1000)}"
+
         # Get event suffix from campaign (usually "_nffb")
         event_suffix = self.get_event_suffix(campaign)
 
@@ -827,7 +911,6 @@ class PrezaoAPI:
         # Use parsed tracking URLs when available, fallback to constructed ones
         base_events = ["start", "firstQuartile", "midpoint", "thirdQuartile", "complete"]
         events = [e + event_suffix for e in base_events]
-        req_id = f"req_{int(time.time() * 1000)}"
         s = 0  # sequence counter
         vast_base_url = vast_url  # Pass full VAST URL to extract content server base
 
@@ -854,12 +937,17 @@ class PrezaoAPI:
                         logger.warning("VAST tracking URL failed: %s", e)
             else:
                 # Fallback: Fire VAST tracking with suffixed event type (to content server)
+                # Use the original reqId and t from VAST URL when available
+                current_t = vast_t if vast_t and i == 0 else str(int(time.time() * 1000))
                 self.fire_vast_event(vast_uuid, event, req_id, s, vast_base_url)
             s += 1
 
-            # Fire adserver tracker for additional events (without suffix for adserver)
-            if base_event in ("start", "complete"):
-                self.fire_adserver_tracker(campaign_id, base_event, vast_uuid)
+            # Fire adserver tracker for additional events using correct event types from HAR
+            # First event: impression, Last event: all-ads-completed_nffb
+            if i == 0:  # First event - impression
+                self.fire_adserver_tracker(campaign_id, "impression", vast_uuid, req_id)
+            elif base_event == "complete":  # Last event - all-ads-completed_nffb
+                self.fire_adserver_tracker(campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
 
             # Realistic delay between events (simulate video playback)
             # Add small random variance to avoid pattern detection
@@ -867,8 +955,11 @@ class PrezaoAPI:
                 delay = random.uniform(4, 10)  # 4-10 seconds per quartile (more realistic)
                 time.sleep(delay)
 
-        # Step 4: Claim reward
+        # Step 4: Check reward credit
         claim_result = self.claim_video_reward(campaign_id, vast_uuid)
+
+        # Step 5: Refresh wallet to get updated balance
+        wallet = self.get_wallet()
 
         return {
             "success": True,
@@ -876,6 +967,8 @@ class PrezaoAPI:
             "vast_uuid": vast_uuid,
             "events_fired": events,
             "claim": claim_result,
+            "wallet_balance": wallet.balance,
+            "wallet_display": wallet.display,
         }
 
     def _parse_vast_tracking(self, xml: str) -> Dict[str, List[str]]:
@@ -910,50 +1003,59 @@ def get_api(context: ContextTypes.DEFAULT_TYPE) -> PrezaoAPI:
 
 
 # ── Modern UI Constants ───────────────────────────────────────────────────
-# Premium minimalist icons
+# Premium minimalist icons - professional and symmetric
 ICO = {
-    "home": "🏠",
-    "wallet": "💎",
-    "package": "🎁",
-    "auto": "🌙",
-    "coin": "🪙",
-    "login": "🔐",
-    "logout": "🚪",
+    "home": "⌂",
+    "wallet": "◆",
+    "package": "◇",
+    "auto": "⏰",
+    "coin": "◈",
+    "login": "⌐",
+    "logout": "⌧",
     "close": "✕",
     "refresh": "⟳",
-    "check": "✅",
-    "error": "❌",
-    "warning": "⚠️",
-    "info": "ℹ️",
-    "clock": "⏰",
-    "phone": "📱",
-    "internet": "🌐",
-    "voice": "📞",
-    "sms": "💬",
-    "balance": "💰",
-    "points": "⭐",
-    "progress": "▰",
-    "progress_empty": "▱",
-    "play": "▶️",
-    "pause": "⏸️",
-    "stop": "⏹️",
-    "settings": "⚙️",
-    "license": "💳",
-    "pix": "💸",
+    "check": "✓",
+    "error": "✕",
+    "warning": "⚠",
+    "info": "ℹ",
+    "clock": "⏱",
+    "phone": "☎",
+    "internet": "⛆",
+    "voice": "☏",
+    "sms": "✉",
+    "balance": "◈",
+    "points": "★",
+    "progress": "█",
+    "progress_empty": "░",
+    "play": "▶",
+    "pause": "⏸",
+    "stop": "■",
+    "settings": "⚙",
+    "license": "◆",
+    "pix": "◈",
     "verified": "✓",
     "lock": "🔒",
     "unlock": "🔓",
-    "rocket": "🚀",
-    "sparkle": "✨",
+    "rocket": "⚡",
+    "sparkle": "✦",
     "star": "★",
     "dot": "●",
     "chevron": "›",
     "menu": "☰",
-    "ninja": "🥷",
+    "ninja": "⌐",
+    "hourglass": "⏳",
+    "hourglass_done": "⏳",
+    "support": "◉",
+    "payment": "◈",
+    "redeem": "◇",
+    "earn": "◈",
+    "link": "⌗",
+    "calendar": "📅",
 }
 
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 THIN_LINE = "────────────────────"
+DOT_LINE = " · · · · · · · · · · "
 
 UNIT_ICON = {"MB": ICO["internet"], "GB": ICO["internet"], "VOZ": ICO["voice"], "SMS": ICO["sms"]}
 UNIT_TITLE = {"MB": "Internet", "GB": "Internet", "VOZ": "Voz", "SMS": "SMS"}
@@ -990,6 +1092,33 @@ def fmt_date(iso: str) -> str:
         return datetime.strptime(iso[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
     except ValueError:
         return ""
+
+
+def fmt_expiry(expires_at: str) -> str:
+    """Format expiry time as human-readable (e.g., '2h 30m', '5d 4h')."""
+    try:
+        dt = datetime.fromisoformat(expires_at)
+        now = datetime.now(timezone.utc)
+        if dt <= now:
+            return "expirado"
+        diff = dt - now
+        total_seconds = int(diff.total_seconds())
+        days = total_seconds // 86400
+        hours = (total_seconds % 86400) // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
+        parts = []
+        if days > 0:
+            parts.append(f"{days}d")
+        if hours > 0:
+            parts.append(f"{hours}h")
+        if minutes > 0:
+            parts.append(f"{minutes}m")
+        if seconds > 0 and not days and not hours:
+            parts.append(f"{seconds}s")
+        return " ".join(parts) if parts else "agora"
+    except Exception:
+        return "—"
 
 
 def license_text(user_id: int) -> str:
@@ -1033,22 +1162,17 @@ def license_keyboard() -> InlineKeyboardMarkup:
 def main_menu_keyboard(logged: bool) -> InlineKeyboardMarkup:
     if not logged:
         return InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"{ICO['login']}  Entrar com meu número", callback_data="menu_login")],
-            [InlineKeyboardButton(f"{ICO['license']}  Licença / Pagamento", callback_data="license_menu")],
-            [InlineKeyboardButton(f"{ICO['info']}  Ajuda / Como funciona", callback_data="menu_help")],
-            [InlineKeyboardButton(f"{ICO['sparkle']}  Grupo de Suporte", url="https://t.me/+TCAWiwY4pKwyNWJh")],
-            [InlineKeyboardButton(f"{ICO['close']}  Fechar", callback_data="menu_close")],
+            [InlineKeyboardButton(f"{ICO['login']}  Entrar", callback_data="menu_login")],
+            [InlineKeyboardButton(f"{ICO['payment']}  Licença / Pagamento", callback_data="license_menu")],
+            [InlineKeyboardButton(f"{ICO['support']}  Suporte", url="https://t.me/+TCAWiwY4pKwyNWJh")],
         ])
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{ICO['package']}  Resgatar pacotes", callback_data="menu_redeem")],
-        [InlineKeyboardButton(f"{ICO['auto']}  Resgate automático", callback_data="auto_menu"),
-         InlineKeyboardButton(f"{ICO['coin']}  Gerar Moedas", callback_data="coin_menu")],
-        [InlineKeyboardButton(f"{ICO['wallet']}  Carteira / Saldo", callback_data="menu_wallet"),
-         InlineKeyboardButton(f"{ICO['sparkle']}  Grupo de Suporte", url="https://t.me/+TCAWiwY4pKwyNWJh")],
-        [InlineKeyboardButton(f"{ICO['info']}  Ajuda / Como funciona", callback_data="menu_help"),
-         InlineKeyboardButton(f"{ICO['license']}  Licença", callback_data="license_menu")],
-        [InlineKeyboardButton(f"{ICO['logout']}  Sair da conta", callback_data="menu_logout"),
-         InlineKeyboardButton(f"{ICO['close']}  Fechar", callback_data="menu_close")],
+        [InlineKeyboardButton(f"{ICO['redeem']}  Resgatar", callback_data="menu_redeem"),
+         InlineKeyboardButton(f"{ICO['earn']}  Gerar Moedas", callback_data="coin_menu")],
+        [InlineKeyboardButton(f"{ICO['auto']}  Auto Resgate", callback_data="auto_menu"),
+         InlineKeyboardButton(f"{ICO['wallet']}  Saldo", callback_data="menu_wallet")],
+        [InlineKeyboardButton(f"{ICO['link']}  Links", callback_data="menu_links"),
+         InlineKeyboardButton(f"{ICO['logout']}  Sair", callback_data="menu_logout")],
     ])
 
 
@@ -1071,11 +1195,10 @@ def code_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def home_text(wallet: Optional[Wallet], summary: Optional[Summary], logged: bool) -> str:
+def home_text(wallet: Optional[Wallet], summary: Optional[Summary], logged: bool, licence_info: Optional[Dict] = None, internet_balance: Optional[Dict] = None) -> str:
     head = f"{ICO['ninja']} {ICO['sparkle']} <b>{APP_NAME}</b> {ICO['ninja']}\n{LINE}"
     if not logged:
-        return (f"{head}\n👋 Olá! Entre com seu número para resgatar pacotes "
-                f"direto por aqui.\n{LINE}")
+        return (f"{head}\n👋 Olá! Entre para acessar suas funções.\n{LINE}")
 
     # Operator detection alert
     if OPERATOR_DETECTED:
@@ -1092,10 +1215,44 @@ def home_text(wallet: Optional[Wallet], summary: Optional[Summary], logged: bool
             body += f"   {ICO['phone']} <b>Linha:</b> <code>{html.escape(wallet.display)}</code>"
     if summary and summary.limit:
         body += f"\n{ICO['clock']} <b>Hoje:</b> {bar(summary.used, summary.limit)} <code>{summary.used}/{summary.limit}</code>"
+
+    # Internet balance
+    if internet_balance:
+        # Extract internet data from ctnt response
+        try:
+            packages = internet_balance.get("packages", [])
+            for pkg in packages:
+                if pkg.get("type") == "DATA" or "internet" in pkg.get("name", "").lower() or "dados" in pkg.get("name", "").lower():
+                    remaining = pkg.get("remaining", 0)
+                    total = pkg.get("total", 0)
+                    unit = pkg.get("unit", "MB")
+                    if remaining > 0 or total > 0:
+                        body += f"\n{ICO['internet']} <b>Internet:</b> <code>{remaining} / {total} {unit}</code>"
+                    break
+            else:
+                # Show first available package
+                for pkg in packages:
+                    remaining = pkg.get("remaining", 0)
+                    total = pkg.get("total", 0)
+                    unit = pkg.get("unit", "MB")
+                    name = pkg.get("name", "Pacote")
+                    if remaining > 0 or total > 0:
+                        body += f"\n{ICO['internet']} <b>{name}:</b> <code>{remaining} / {total} {unit}</code>"
+                        break
+        except Exception:
+            pass
+
+    # Account expiry
+    if licence_info and licence_info.get("expires_at"):
+        expiry_text = fmt_expiry(licence_info["expires_at"])
+        kind = licence_info.get("type", "")
+        badge = "🎁 Teste" if kind == "trial" else "✅ Licença"
+        body += f"\n{ICO['calendar']} <b>{badge}:</b> <code>{expiry_text}</code>"
+
     if not body:
         body = "\n✅ Conectado"
 
-    return f"{head}{body}\n{LINE}\n<i>Toque em uma opção abaixo {ICO['chevron']}</i>"
+    return f"{head}{body}\n{LINE}\n<i>Selecione uma opção {ICO['chevron']}</i>"
 
 
 def fmt_wallet(w: Wallet, s: Optional[Summary] = None) -> str:
@@ -1220,22 +1377,28 @@ def _redeem_data(api: PrezaoAPI, fresh: bool = False) -> Tuple[Wallet, Summary, 
     return data
 
 
-def _dash_data(api: PrezaoAPI) -> Tuple[Wallet, Summary]:
+def _dash_data(api: PrezaoAPI) -> Tuple[Wallet, Summary, Dict]:
     wallet, summary, _ = _redeem_data(api)
-    return wallet, summary
+    internet_balance = {}
+    try:
+        internet_balance = api.get_internet_balance()
+    except Exception as e:
+        logger.warning("Failed to get internet balance: %s", e)
+    return wallet, summary, internet_balance
 
 
 async def render_home(update: Update, context: ContextTypes.DEFAULT_TYPE, notice: str = ""):
     logged = is_logged(context)
-    wallet = summary = None
+    wallet = summary = internet_balance = None
+    licence_info = license_get(update.effective_user.id) if logged else None
     if logged:
         try:
-            wallet, summary = await asyncio.wait_for(
+            wallet, summary, internet_balance = await asyncio.wait_for(
                 asyncio.to_thread(_dash_data, get_api(context)), 20
             )
         except Exception as e:
             logger.info("Painel sem dados: %s", e)
-    text = home_text(wallet, summary, logged)
+    text = home_text(wallet, summary, logged, licence_info, internet_balance)
     if notice:
         text = f"{notice}\n\n{text}"
     await show(update, context, text, main_menu_keyboard(logged))
@@ -1308,6 +1471,33 @@ async def menu_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<i>Desenvolvido para PrezaoFree • Central de Pacotes</i>"
     )
     await show(update, context, text, back_keyboard())
+
+
+@cooldown
+async def menu_links(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    text = (
+        f"{ICO['link']} <b>Links Úteis</b>\n{LINE}\n\n"
+        f"{ICO['globe']} <b>PrezaoFree</b>\n"
+        "https://prezaofree.com.br\n\n"
+        f"{ICO['support']} <b>Suporte / Grupo</b>\n"
+        "https://t.me/+TCAWiwY4pKwyNWJh\n\n"
+        f"{ICO['payment']} <b>Pagamento / Licença</b>\n"
+        "Use o comando /pagamento ou o botão 'Licença / Pagamento' no menu.\n\n"
+        f"{ICO['info']} <b>Ajuda</b>\n"
+        "Comando: /help\n\n"
+        f"{LINE}\n"
+        f"<i>Mantenha seu X_API_TOKEN atualizado para login funcionar.</i>"
+    )
+    await show(update, context, text, back_keyboard())
+
+
+@cooldown
+async def pagamento_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await ack(update)
+    uid = update.effective_user.id
+    text = license_text(uid)
+    await show(update, context, text, license_keyboard())
 
 
 @cooldown
@@ -2125,11 +2315,13 @@ def coin_keyboard(context: ContextTypes.DEFAULT_TYPE) -> InlineKeyboardMarkup:
     watched_today = context.user_data.get("video_watched_today", 0)
     limit = context.user_data.get("video_daily_limit", VIDEO_DAILY_LIMIT)
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{ICO['play']}  Assistir vídeo agora  ({watched_today}/{limit} hoje)", callback_data="coin_watch_now")],
-        [InlineKeyboardButton(f"{ICO['lock'] if on else ICO['check']}  Auto-vídeo ({AUTO_VIDEO_TIME_TXT})", callback_data="coin_toggle"),
-         InlineKeyboardButton(f"{ICO['settings']}  Limite diário: {limit}", callback_data="coin_config")],
-        [InlineKeyboardButton(f"{ICO['info']}  Como funciona", callback_data="coin_help"),
-         InlineKeyboardButton(f"{ICO['home']}  Início", callback_data="menu_main")],
+        [InlineKeyboardButton(f"{ICO['play']}  1 vídeo  ({watched_today}/{limit})", callback_data="coin_watch_now")],
+        [InlineKeyboardButton(f"{ICO['rocket']}  20", callback_data="coin_watch_batch_20"),
+         InlineKeyboardButton(f"{ICO['rocket']}  30", callback_data="coin_watch_batch_30"),
+         InlineKeyboardButton(f"{ICO['rocket']}  50", callback_data="coin_watch_batch_50")],
+        [InlineKeyboardButton(f"{ICO['lock'] if on else ICO['check']}  Auto ({AUTO_VIDEO_TIME_TXT})", callback_data="coin_toggle"),
+         InlineKeyboardButton(f"{ICO['settings']}  Limite: {limit}", callback_data="coin_config")],
+        [InlineKeyboardButton(f"{ICO['home']}  Início", callback_data="menu_main")],
     ])
 
 
@@ -2271,6 +2463,19 @@ async def coin_watch_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     vast_uuid = vast_uuid_match.group(1)
 
+    # Extract reqId and t from VAST URL query params (per HAR capture)
+    req_id = None
+    try:
+        parsed = urllib.parse.urlparse(vast_url)
+        params = urllib.parse.parse_qs(parsed.query)
+        if "reqId" in params:
+            req_id = params["reqId"][0]
+    except Exception:
+        pass
+    # Fallback: generate reqId if not in URL
+    if not req_id:
+        req_id = f"req_{int(time.time() * 1000)}"
+
     # Get event suffix from campaign
     event_suffix = api.get_event_suffix(campaign)
 
@@ -2310,9 +2515,12 @@ async def coin_watch_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(api.fire_vast_event, vast_uuid, event, req_id, s, vast_url)
         s += 1
 
-        # Fire adserver tracker for key events (without suffix for adserver)
-        if base_event in ("start", "complete"):
-            await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, base_event, vast_uuid)
+        # Fire adserver tracker with correct event types from HAR capture
+        # First event: impression, Last event: all-ads-completed_nffb
+        if i == 0:  # First event - impression
+            await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "impression", vast_uuid, req_id)
+        elif base_event == "complete":  # Last event - all-ads-completed_nffb
+            await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
 
         # Realistic delay (simulate video playing)
         if base_event != "complete":
@@ -2343,7 +2551,10 @@ async def coin_watch_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["video_watched_today"] = context.user_data.get("video_watched_today", 0) + 1
 
     # Success message
-    reward_pts = claim_result.get("points") or claim_result.get("reward") or claim_result.get("credits") or claim_result.get("earned") or 0
+    if isinstance(claim_result, list):
+        reward_pts = sum(c.get("points", c.get("value", c.get("amount", 0))) for c in claim_result if isinstance(c, dict))
+    else:
+        reward_pts = claim_result.get("points") or claim_result.get("reward") or claim_result.get("credits") or claim_result.get("earned") or 0
     text = (
         f"{ICO['check']} <b>Vídeo assistido com sucesso!</b>\n{LINE}\n"
         f"{ICO['coin']} <b>Moedas ganhas:</b> +{reward_pts}\n"
@@ -2352,6 +2563,237 @@ async def coin_watch_now(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"{LINE}"
     )
     await show(update, context, text, coin_keyboard(context))
+
+
+# ── Batch Video Watch with Real-Time Progress ────────────────────────────────
+async def coin_watch_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, count: int):
+    """Watch multiple videos in sequence with real-time progress updates."""
+    await ack(update)
+    if not _licensed_guard(update):
+        return await need_license(update, context)
+    if not is_logged(context):
+        return await need_login(update, context)
+
+    api = get_api(context)
+
+    # Get initial wallet for internet packages info
+    try:
+        initial_wallet = await asyncio.to_thread(api.get_wallet)
+        summary, packages = await asyncio.to_thread(api.get_packages)
+        internet_available = []
+        for pkg in packages:
+            if pkg.available and pkg.unit in ("MB", "GB"):
+                internet_available.append(f"{pkg.offer} ({pkg.price} pts)")
+        internet_text = "\n".join(internet_available) if internet_available else "Nenhum pacote disponível"
+    except Exception:
+        initial_wallet = None
+        internet_text = "Erro ao carregar pacotes"
+
+    # Initial message
+    start_time = time.time()
+    msg = await show(
+        update, context,
+        f"{ICO['rocket']} <b>Iniciando lote de {count} vídeos...</b>\n{LINE}\n"
+        f"{progress_bar(0, count)} <i>Preparando...</i>\n"
+        f"{ICO['clock']} Tempo estimado: ~{count * 30}s\n"
+        f"{ICO['internet']} <b>Internet disponível:</b>\n{internet_text}",
+        InlineKeyboardMarkup([[InlineKeyboardButton(f"{ICO['stop']} Cancelar", callback_data="coin_cancel_batch")]])
+    )
+
+    total_earned = 0
+    videos_completed = 0
+    videos_failed = 0
+
+    for video_num in range(1, count + 1):
+        # Check if cancelled (we can't easily check cancellation in this model,
+        # but we can allow the user to stop by checking a flag)
+        if context.user_data.get("cancel_batch_video"):
+            break
+
+        elapsed = time.time() - start_time
+        avg_time = elapsed / max(videos_completed, 1) if videos_completed > 0 else 30
+        remaining = int(avg_time * (count - videos_completed))
+
+        # Update progress before starting video
+        await show(
+            update, context,
+            f"{ICO['rocket']} <b>Lote de vídeos: {video_num}/{count}</b>\n{LINE}\n"
+            f"{progress_bar(videos_completed, count)}\n"
+            f"{ICO['coin']} <b>Ganho nesta sessão:</b> +{total_earned} pts\n"
+            f"{ICO['points']} <b>Saldo atual:</b> {pts(initial_wallet.balance) if initial_wallet else '?'} pts\n"
+            f"{ICO['clock']} <b>Tempo decorrido:</b> {int(elapsed)}s  |  <b>Restante estimado:</b> ~{remaining}s\n"
+            f"{ICO['internet']} <b>Internet disponível:</b>\n{internet_text}",
+            InlineKeyboardMarkup([[InlineKeyboardButton(f"{ICO['stop']} Cancelar", callback_data="coin_cancel_batch")]])
+        )
+
+        # Watch one video using the same logic as coin_watch_now
+        try:
+            campaign = await asyncio.to_thread(api.get_video_campaign)
+            if not campaign:
+                if OPERATOR_DETECTED:
+                    await show(
+                        update, context,
+                        f"{ICO['warning']} <b>Operadora detectou o bot</b>\n{LINE}\n"
+                        f"Vídeos indisponíveis no momento.\n"
+                        f"Completados: {videos_completed}/{count} | Ganhos: +{total_earned} pts",
+                        coin_keyboard(context)
+                    )
+                else:
+                    await show(
+                        update, context,
+                        f"{ICO['error']} <b>Nenhum vídeo disponível</b>\n{LINE}\n"
+                        f"Tente novamente mais tarde.\n"
+                        f"Completados: {videos_completed}/{count} | Ganhos: +{total_earned} pts",
+                        coin_keyboard(context)
+                    )
+                break
+
+            vast_url = campaign.get("vast_url")
+            campaign_id = str(campaign.get("campaign_id") or "")
+            if not vast_url:
+                videos_failed += 1
+                continue
+
+            vast_uuid_match = re.search(r"/vast/([a-f0-9-]+)", vast_url)
+            if not vast_uuid_match:
+                videos_failed += 1
+                continue
+            vast_uuid = vast_uuid_match.group(1)
+
+            # Extract reqId and t from VAST URL query params (per HAR capture)
+            req_id = None
+            vast_t = None
+            try:
+                parsed = urllib.parse.urlparse(vast_url)
+                params = urllib.parse.parse_qs(parsed.query)
+                if "reqId" in params:
+                    req_id = params["reqId"][0]
+                if "t" in params:
+                    vast_t = params["t"][0]
+            except Exception:
+                pass
+            # Fallback: generate reqId if not in URL
+            if not req_id:
+                req_id = f"req_{int(time.time() * 1000)}"
+
+            event_suffix = api.get_event_suffix(campaign)
+
+            # Fetch VAST XML
+            vast_xml = await asyncio.to_thread(api.get_vast_xml, vast_url)
+
+            # Fire VAST tracking events
+            base_events = ["start", "firstQuartile", "midpoint", "thirdQuartile", "complete"]
+            events = [e + event_suffix for e in base_events]
+            s = 0
+
+            import random
+            for i, (base_event, event) in enumerate(zip(base_events, events)):
+                # Update progress during video
+                progress_text = {
+                    "start": "Iniciando...",
+                    "firstQuartile": "25%",
+                    "midpoint": "50%",
+                    "thirdQuartile": "75%",
+                    "complete": "100% ✓",
+                }[base_event]
+
+                elapsed = time.time() - start_time
+                avg_time = elapsed / max(videos_completed, 1) if videos_completed > 0 else 30
+                remaining = int(avg_time * (count - videos_completed))
+
+                await show(
+                    update, context,
+                    f"{ICO['rocket']} <b>Lote de vídeos: {video_num}/{count}</b>  |  Vídeo {progress_text}\n{LINE}\n"
+                    f"{progress_bar(videos_completed, count)}\n"
+                    f"{ICO['coin']} <b>Ganho nesta sessão:</b> +{total_earned} pts\n"
+                    f"{ICO['points']} <b>Saldo atual:</b> {pts(initial_wallet.balance) if initial_wallet else '?'} pts\n"
+                    f"{ICO['clock']} <b>Tempo decorrido:</b> {int(elapsed)}s  |  <b>Restante estimado:</b> ~{remaining}s\n"
+                    f"{ICO['internet']} <b>Internet disponível:</b>\n{internet_text}",
+                    InlineKeyboardMarkup([[InlineKeyboardButton(f"{ICO['stop']} Cancelar", callback_data="coin_cancel_batch")]])
+                )
+
+                await asyncio.to_thread(api.fire_vast_event, vast_uuid, event, req_id, s, vast_url)
+                s += 1
+
+                # Fire adserver tracker with correct event types from HAR capture
+                # First event: impression, Last event: all-ads-completed_nffb
+                if i == 0:  # First event - impression
+                    await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "impression", vast_uuid, req_id)
+                elif base_event == "complete":  # Last event - all-ads-completed_nffb
+                    await asyncio.to_thread(api.fire_adserver_tracker, campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
+
+                if base_event != "complete":
+                    delay = random.uniform(2, 5)
+                    await asyncio.sleep(delay)
+
+            # Claim reward
+            claim_result = await asyncio.to_thread(api.claim_video_reward, campaign_id, vast_uuid)
+
+            # Calculate reward
+            if isinstance(claim_result, list):
+                reward_pts = sum(c.get("points", c.get("value", c.get("amount", 0))) for c in claim_result if isinstance(c, dict))
+            else:
+                reward_pts = claim_result.get("points") or claim_result.get("reward") or claim_result.get("credits") or claim_result.get("earned") or 0
+
+            total_earned += reward_pts
+            videos_completed += 1
+
+            # Update daily counter
+            today = datetime.now(TZ).strftime("%Y-%m-%d")
+            if context.user_data.get("video_last_date") != today:
+                context.user_data["video_watched_today"] = 0
+                context.user_data["video_last_date"] = today
+            context.user_data["video_watched_today"] = context.user_data.get("video_watched_today", 0) + 1
+
+            # Refresh wallet for updated balance
+            try:
+                wallet = await asyncio.to_thread(api.get_wallet)
+                initial_wallet = wallet
+            except Exception:
+                pass
+
+            # Small delay between videos
+            if video_num < count:
+                delay = random.uniform(VIDEO_MIN_DELAY, VIDEO_MAX_DELAY)
+                await asyncio.sleep(delay)
+
+        except Exception as e:
+            logger.error(f"Erro no vídeo {video_num}/{count}: {e}")
+            videos_failed += 1
+            # Small delay before next attempt
+            if video_num < count:
+                delay = random.uniform(VIDEO_MIN_DELAY, VIDEO_MAX_DELAY)
+                await asyncio.sleep(delay)
+            continue
+            if video_num < count:
+                delay = random.uniform(VIDEO_MIN_DELAY, VIDEO_MAX_DELAY)
+                await asyncio.sleep(delay)
+            continue
+
+    # Final message
+    elapsed = time.time() - start_time
+    await show(
+        update, context,
+        f"{ICO['check']} <b>Lote de vídeos concluído!</b>\n{LINE}\n"
+        f"{ICO['coin']} <b>Vídeos assistidos:</b> {videos_completed}/{count}\n"
+        f"{ICO['error']} <b>Falhas:</b> {videos_failed}\n"
+        f"{ICO['sparkle']} <b>Total ganho:</b> +{total_earned} pts\n"
+        f"{ICO['points']} <b>Saldo final:</b> {pts(initial_wallet.balance) if initial_wallet else '?'} pts\n"
+        f"{ICO['clock']} <b>Tempo total:</b> {int(elapsed)}s\n"
+        f"{ICO['clock']} <b>Hoje:</b> {context.user_data.get('video_watched_today', 0)}/{context.user_data.get('video_daily_limit', VIDEO_DAILY_LIMIT)} vídeos\n"
+        f"{LINE}\n"
+        f"{ICO['internet']} <b>Internet disponível:</b>\n{internet_text}",
+        coin_keyboard(context)
+    )
+
+    # Clear cancel flag
+    context.user_data["cancel_batch_video"] = False
+
+
+async def coin_cancel_batch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Cancel batch video watching."""
+    await ack(update, "Cancelando...")
+    context.user_data["cancel_batch_video"] = True
 
 
 def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wallet]]:
@@ -2390,6 +2832,20 @@ def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wa
                 continue
             vast_uuid = vast_uuid_match.group(1)
 
+            # Extract reqId and t from VAST URL query params (per HAR capture)
+            req_id = None
+            try:
+                import urllib.parse
+                parsed = urllib.parse.urlparse(vast_url)
+                params = urllib.parse.parse_qs(parsed.query)
+                if "reqId" in params:
+                    req_id = params["reqId"][0]
+            except Exception:
+                pass
+            # Fallback: generate reqId if not in URL
+            if not req_id:
+                req_id = f"req_{int(time.time() * 1000)}"
+
             # Get event suffix from campaign
             event_suffix = api.get_event_suffix(campaign)
 
@@ -2402,16 +2858,18 @@ def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wa
             # 5. Simulate video playback with VAST tracking events (with suffix)
             base_events = ["start", "firstQuartile", "midpoint", "thirdQuartile", "complete"]
             events = [e + event_suffix for e in base_events]
-            req_id = f"req_{int(time.time() * 1000)}"
             s = 0
 
-            for base_event, event in zip(base_events, events):
+            for i, (base_event, event) in enumerate(zip(base_events, events)):
                 api.fire_vast_event(vast_uuid, event, req_id, s, vast_url)
                 s += 1
 
-                # Fire adserver tracker for key events (without suffix for adserver)
-                if base_event in ("start", "complete") and campaign_id:
-                    api.fire_adserver_tracker(campaign_id, base_event, vast_uuid)
+                # Fire adserver tracker with correct event types from HAR capture
+                # First event: impression, Last event: all-ads-completed_nffb
+                if i == 0:  # First event - impression
+                    api.fire_adserver_tracker(campaign_id, "impression", vast_uuid, req_id)
+                elif base_event == "complete":  # Last event - all-ads-completed_nffb
+                    api.fire_adserver_tracker(campaign_id, "all-ads-completed_nffb", vast_uuid, req_id)
 
                 # Realistic delay between events (simulate video playing)
                 if base_event != "complete":
@@ -2420,8 +2878,13 @@ def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wa
             # 6. Claim reward
             claim_result = api.claim_video_reward(campaign_id, vast_uuid)
 
-            title = str(claim_result.get("title") or "").replace("\n", " ").strip()
-            message = str(claim_result.get("message") or "").strip()
+            title = ""
+            message = ""
+            if isinstance(claim_result, dict):
+                title = str(claim_result.get("title") or "").replace("\n", " ").strip()
+                message = str(claim_result.get("message") or "").strip()
+            elif isinstance(claim_result, list):
+                message = f"Recebido {len(claim_result)} item(ns)"
             ok = not looks_like_failure(title, message)
 
             reward = ""
@@ -2430,6 +2893,10 @@ def _video_run(api: PrezaoAPI) -> Tuple[List[Tuple[str, bool, str]], Optional[Wa
                     if k in claim_result and claim_result[k]:
                         reward = f" (+{claim_result[k]} pts)"
                         break
+            elif isinstance(claim_result, list):
+                total = sum(c.get("points", c.get("value", c.get("amount", 0))) for c in claim_result if isinstance(c, dict))
+                if total:
+                    reward = f" (+{total} pts)"
 
             report.append((f"Vídeo #{i+1}{reward}", ok, message or title or "OK"))
 
@@ -2874,6 +3341,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("painel", cmd_painel))
+    app.add_handler(CommandHandler("pagamento", pagamento_cmd))
     app.add_handler(login_conv)
     app.add_handler(CallbackQueryHandler(menu_main, pattern="^menu_main$"))
     app.add_handler(CallbackQueryHandler(menu_logout, pattern="^menu_logout$"))
@@ -2881,6 +3349,7 @@ def main():
     app.add_handler(CallbackQueryHandler(menu_redeem, pattern="^menu_redeem$"))
     app.add_handler(CallbackQueryHandler(menu_close, pattern="^menu_close$"))
     app.add_handler(CallbackQueryHandler(menu_help, pattern="^menu_help$"))
+    app.add_handler(CallbackQueryHandler(menu_links, pattern="^menu_links$"))
     app.add_handler(CallbackQueryHandler(menu_settings, pattern="^menu_settings$"))
     app.add_handler(CallbackQueryHandler(license_menu, pattern="^license_menu$"))
     app.add_handler(CallbackQueryHandler(license_pay, pattern="^license_pay$"))
@@ -2898,6 +3367,10 @@ def main():
     app.add_handler(CallbackQueryHandler(coin_toggle, pattern="^coin_toggle$"))
     app.add_handler(CallbackQueryHandler(coin_config, pattern="^coin_config$"))
     app.add_handler(CallbackQueryHandler(coin_watch_now, pattern="^coin_watch_now$"))
+    app.add_handler(CallbackQueryHandler(lambda u, c: coin_watch_batch(u, c, 20), pattern="^coin_watch_batch_20$"))
+    app.add_handler(CallbackQueryHandler(lambda u, c: coin_watch_batch(u, c, 30), pattern="^coin_watch_batch_30$"))
+    app.add_handler(CallbackQueryHandler(lambda u, c: coin_watch_batch(u, c, 50), pattern="^coin_watch_batch_50$"))
+    app.add_handler(CallbackQueryHandler(coin_cancel_batch, pattern="^coin_cancel_batch$"))
     app.add_handler(CallbackQueryHandler(coin_help, pattern="^coin_help$"))
     app.add_handler(CallbackQueryHandler(lambda u, c: c.bot.answer_callback_query(u.callback_query.id), pattern="^noop$"))
     app.add_error_handler(on_error)
